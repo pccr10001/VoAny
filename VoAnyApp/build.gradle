@@ -1,4 +1,14 @@
 apply plugin: 'com.android.application'
+
+def requestedAbis = providers.gradleProperty('voanyAbis').orNull
+def splitAbis = requestedAbis
+        ? requestedAbis.split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+        : ['arm64-v8a', 'x86_64']
+def propVersionName = providers.gradleProperty('voanyVersionName').orNull
+def propVersionCode = providers.gradleProperty('voanyVersionCode').orNull
+def releaseStorePath = System.getenv('VOANY_KEYSTORE_PATH')
+def hasReleaseKeystore = releaseStorePath != null && !releaseStorePath.trim().isEmpty() && file(releaseStorePath).exists()
+
 android {
     namespace 'li.power.app.voany'
     compileSdk 36
@@ -6,9 +16,35 @@ android {
         applicationId 'li.power.app.voany'
         minSdk 31
         targetSdk 36
-        versionCode 93
-        versionName '0.3.0'
+        versionCode propVersionCode ? Integer.parseInt(propVersionCode.trim()) : 93
+        versionName propVersionName && !propVersionName.trim().isEmpty() ? propVersionName.trim() : '0.3.0'
         testInstrumentationRunner 'li.power.app.voany.SmsInstrumentation'
+    }
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword System.getenv('VOANY_KEYSTORE_PASSWORD') ?: ''
+                keyAlias System.getenv('VOANY_KEY_ALIAS') ?: ''
+                keyPassword System.getenv('VOANY_KEY_PASSWORD') ?: ''
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    if (providers.gradleProperty('voanySplitAbi').orNull == 'true') {
+        splits {
+            abi {
+                enable true
+                reset()
+                include(*splitAbis)
+                universalApk true
+            }
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8

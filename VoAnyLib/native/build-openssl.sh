@@ -6,5 +6,5 @@ set -euo pipefail
 : "${OPENSSL_SRC:?Set OPENSSL_SRC to the OpenSSL source directory}"
 task_lib_root="$(cd "$(dirname "$0")/.." && pwd)"
 export OUT="$task_lib_root/src/main/jni/openssl"
-export ABIS=arm64-v8a MIN_SDK=31 NO_DOCKER=1
+export ABIS="${ABIS:-arm64-v8a x86_64}" MIN_SDK=31 NO_DOCKER=1
 bash "$task_lib_root/.upstream/strongswan/src/frontends/android/openssl/build.sh"

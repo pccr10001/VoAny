@@ -22,7 +22,11 @@ Availability depends on the SIM and core network. Emergency calling is not suppo
 
 ## Building
 
-Requirements: JDK 17, Android SDK 36, NDK `27.1.12297006`, Git, and Python 3.9 or later. The current build supports `arm64-v8a` devices running Android 12 (API 31) or later.
+Requirements: JDK 17, Android SDK 36, NDK `27.1.12297006`, Git, and Python 3.9 or later. The current build supports `arm64-v8a` and `x86_64` devices running Android 12 (API 31) or later.
+
+### CI Releases (GitHub Actions)
+
+Pushing a git tag (or publishing a GitHub Release with a new tag) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds OpenSSL 3.5.4 and the NDK libraries for both `arm64-v8a` and `x86_64`, runs unit tests, and attaches `arm64-v8a`, `x86_64`, and `universal` APKs plus `SHA256SUMS.txt` to the GitHub Release. Release signing uses optional repository secrets (`VOANY_KEYSTORE_BASE64`, `VOANY_KEYSTORE_PASSWORD`, `VOANY_KEY_ALIAS`, `VOANY_KEY_PASSWORD`) and falls back to debug signing when unset.
 
 Set the Android SDK path in `local.properties`, for example:
 
