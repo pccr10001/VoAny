@@ -28,6 +28,10 @@ import android.os.Build;
 import java.util.ArrayList;
 import java.util.PriorityQueue;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import androidx.annotation.RequiresApi;
 
@@ -37,6 +41,9 @@ public class Scheduler extends BroadcastReceiver
 	private final Context mContext;
 	private final AlarmManager mManager;
 	private final PriorityQueue<ScheduledJob> mJobs;
+	private final ScheduledExecutorService mFallbackExecutor = Executors.newSingleThreadScheduledExecutor();
+	private ScheduledFuture<?> mFallbackFuture;
+	private volatile boolean mTerminated;
 
 	@SuppressLint("UnspecifiedRegisterReceiverFlag")
 	public Scheduler(Context context)
@@ -63,12 +70,19 @@ public class Scheduler extends BroadcastReceiver
 	 */
 	public void Terminate()
 	{
+		mTerminated = true;
 		synchronized (this)
 		{
 			mJobs.clear();
+			if (mFallbackFuture != null)
+			{
+				mFallbackFuture.cancel(false);
+				mFallbackFuture = null;
+			}
 		}
-		mManager.cancel(createIntent());
-		mContext.unregisterReceiver(this);
+		mFallbackExecutor.shutdownNow();
+		try { mManager.cancel(createIntent()); } catch (Exception ignored) {}
+		try { mContext.unregisterReceiver(this); } catch (Exception ignored) {}
 	}
 
 	/**
@@ -99,6 +113,40 @@ public class Scheduler extends BroadcastReceiver
 		return PendingIntent.getBroadcast(mContext, 0, intent, flags);
 	}
 
+	@RequiresApi(api = Build.VERSION_CODES.M)
+	private void scheduleNextAlarmLocked(long triggerAtMs)
+	{
+		if (mFallbackFuture != null)
+		{
+			mFallbackFuture.cancel(false);
+			mFallbackFuture = null;
+		}
+		boolean canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || mManager.canScheduleExactAlarms();
+		if (canExact)
+		{
+			try
+			{
+				mManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, createIntent());
+				return;
+			}
+			catch (SecurityException ignored)
+			{
+			}
+		}
+		long delayMs = Math.max(1L, triggerAtMs - System.currentTimeMillis());
+		if (!mTerminated && !mFallbackExecutor.isShutdown())
+		{
+			mFallbackFuture = mFallbackExecutor.schedule(this::dispatchDueJobs, delayMs, TimeUnit.MILLISECONDS);
+		}
+		try
+		{
+			mManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, createIntent());
+		}
+		catch (Exception ignored)
+		{
+		}
+	}
+
 	/**
 	 * Schedule executing a job in the future.
 	 * Called via JNI from different threads.
@@ -109,6 +157,7 @@ public class Scheduler extends BroadcastReceiver
 	@RequiresApi(api = Build.VERSION_CODES.M)
 	public void scheduleJob(String id, long ms)
 	{
+		if (mTerminated) return;
 		synchronized (this)
 		{
 			ScheduledJob job = new ScheduledJob(id, System.currentTimeMillis() + ms);
@@ -116,8 +165,7 @@ public class Scheduler extends BroadcastReceiver
 
 			if (job == mJobs.peek())
 			{	/* update the alarm if the job has to be executed before all others */
-				PendingIntent pending = createIntent();
-				mManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, job.Time, pending);
+				scheduleNextAlarmLocked(job.Time);
 			}
 		}
 	}
@@ -126,6 +174,13 @@ public class Scheduler extends BroadcastReceiver
 	@Override
 	public void onReceive(Context context, Intent intent)
 	{
+		dispatchDueJobs();
+	}
+
+	@RequiresApi(api = Build.VERSION_CODES.M)
+	private void dispatchDueJobs()
+	{
+		if (mTerminated) return;
 		ArrayList<ScheduledJob> jobs = new ArrayList<>();
 		long now = System.currentTimeMillis();
 
@@ -143,14 +198,16 @@ public class Scheduler extends BroadcastReceiver
 			}
 			if (job != null)
 			{
-				PendingIntent pending = createIntent();
-				mManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, job.Time, pending);
+				scheduleNextAlarmLocked(job.Time);
 			}
 		}
 
 		for (ScheduledJob job : jobs)
 		{
-			executeJob(job.Id);
+			if (!mTerminated)
+			{
+				executeJob(job.Id);
+			}
 		}
 	}
 

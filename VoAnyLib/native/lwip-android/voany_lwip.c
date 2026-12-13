@@ -82,6 +82,26 @@ JNIEXPORT jbyteArray JNICALL Java_org_voany_android_net_Lwip_recv(JNIEnv *env,jc
  if(max<1 || max>65535)return NULL;unsigned char *data=malloc(max);if(!data){errno=ENOMEM;error(env,"recv");return NULL;}int size=lwip_recv(fd,data,max,0);jbyteArray result=NULL;
  if(size<0)error(env,"recv");else{result=(*env)->NewByteArray(env,size);if(result)(*env)->SetByteArrayRegion(env,result,0,size,(void*)data);}free(data);return result;
 }
+JNIEXPORT jbyteArray JNICALL Java_org_voany_android_net_Lwip_recvFrom(JNIEnv *env,jclass c,jint fd,jint max,jbyteArray peerOut){
+ if(max<1 || max>65535)return NULL;unsigned char *data=malloc(max);if(!data){errno=ENOMEM;error(env,"recvFrom");return NULL;}
+ struct sockaddr_storage from;socklen_t fromlen=sizeof(from);memset(&from,0,sizeof(from));
+ int size=lwip_recvfrom(fd,data,max,0,(struct sockaddr*)&from,&fromlen);jbyteArray result=NULL;
+ if(size<0){error(env,"recvFrom");}else{
+  if(peerOut && (*env)->GetArrayLength(env,peerOut)>=19){
+   jbyte meta[19];memset(meta,0,sizeof(meta));
+   if(from.ss_family==AF_INET){
+    struct sockaddr_in *a=(struct sockaddr_in*)&from;uint16_t port=lwip_ntohs(a->sin_port);
+    meta[0]=4;memcpy(meta+1,&a->sin_addr,4);meta[5]=(jbyte)(port>>8);meta[6]=(jbyte)(port&255);
+   }else if(from.ss_family==AF_INET6){
+    struct sockaddr_in6 *a=(struct sockaddr_in6*)&from;uint16_t port=lwip_ntohs(a->sin6_port);
+    meta[0]=16;memcpy(meta+1,&a->sin6_addr,16);meta[17]=(jbyte)(port>>8);meta[18]=(jbyte)(port&255);
+   }
+   (*env)->SetByteArrayRegion(env,peerOut,0,19,meta);
+  }
+  result=(*env)->NewByteArray(env,size);if(result)(*env)->SetByteArrayRegion(env,result,0,size,(void*)data);
+ }
+ free(data);return result;
+}
 JNIEXPORT void JNICALL Java_org_voany_android_net_Lwip_close(JNIEnv *env,jclass c,jint fd){lwip_shutdown(fd,SHUT_RDWR);lwip_close(fd);}
 
 JNIEXPORT void JNICALL Java_org_voany_android_net_Lwip_listen(JNIEnv *env,jclass c,jint fd){if(lwip_listen(fd,4)<0)error(env,"listen");}

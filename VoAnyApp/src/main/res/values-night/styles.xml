@@ -1,0 +1,20 @@
+<resources>
+    <style name="VoAnyTheme" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/voany_primary</item>
+        <item name="colorOnPrimary">@color/voany_on_primary</item>
+        <item name="colorPrimaryContainer">@color/voany_primary_soft</item>
+        <item name="colorOnPrimaryContainer">@color/voany_ink</item>
+        <item name="colorSecondary">@color/voany_primary</item>
+        <item name="colorSurface">@color/voany_surface</item>
+        <item name="colorSurfaceVariant">@color/voany_surface_subtle</item>
+        <item name="colorOnSurface">@color/voany_ink</item>
+        <item name="colorOnSurfaceVariant">@color/voany_muted</item>
+        <item name="colorOutline">@color/voany_outline</item>
+        <item name="android:colorBackground">@color/voany_bg</item>
+        <item name="android:windowBackground">@color/voany_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

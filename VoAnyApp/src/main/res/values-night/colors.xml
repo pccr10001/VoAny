@@ -1,0 +1,22 @@
+<resources>
+    <color name="voany_bg">#0A1211</color>
+    <color name="voany_surface">#121D1B</color>
+    <color name="voany_surface_subtle">#1A2926</color>
+    <color name="voany_outline">#243834</color>
+
+    <color name="voany_primary">#2DD4BF</color>
+    <color name="voany_primary_soft">#133F3A</color>
+    <color name="voany_on_primary">#062420</color>
+
+    <color name="voany_ink">#EDF5F3</color>
+    <color name="voany_muted">#8DA39E</color>
+
+    <color name="voany_ok">#4ADE80</color>
+    <color name="voany_ok_soft">#123322</color>
+    <color name="voany_warn">#FBBF24</color>
+    <color name="voany_warn_soft">#36260A</color>
+    <color name="voany_err">#F87171</color>
+    <color name="voany_err_soft">#3A1515</color>
+    <color name="voany_idle">#94A3B8</color>
+    <color name="voany_idle_soft">#1E293B</color>
+</resources>

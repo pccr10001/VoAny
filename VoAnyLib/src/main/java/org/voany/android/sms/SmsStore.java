@@ -10,6 +10,10 @@ import java.util.*;
 public final class SmsStore extends SQLiteOpenHelper {
     public static final String SENDING="Sending",WAITING="Awaiting SMSC",ACCEPTED="SMSC accepted",DELIVERED="Delivered",FAILED="Failed",UNKNOWN="Unconfirmed";
     private static SmsStore instance;
+    private static final java.util.concurrent.CopyOnWriteArrayList<Runnable> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    public static void addListener(Runnable listener){if(listener!=null)listeners.addIfAbsent(listener);}
+    public static void removeListener(Runnable listener){listeners.remove(listener);}
+    private static void notifyChanged(){for(Runnable r:listeners)try{r.run();}catch(Exception ignored){}}
     public static synchronized SmsStore get(Context context){if(instance==null)instance=new SmsStore(context.getApplicationContext());return instance;}
     public static final class Message {
         public final long id,time;
@@ -46,7 +50,7 @@ public final class SmsStore extends SQLiteOpenHelper {
     public synchronized long outgoing(int subscription,String peer,String text,List<SmsCodec.Part> parts){
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             long id=insertMessage(db,subscription,true,peer,text,SENDING,System.currentTimeMillis());
-            for(SmsCodec.Part part:parts){ContentValues v=new ContentValues();v.put("message",id);v.put("ordinal",part.index);v.put("tp_ref",part.reference);v.put("state",SENDING);db.insertOrThrow("parts",null,v);}db.setTransactionSuccessful();return id;
+            for(SmsCodec.Part part:parts){ContentValues v=new ContentValues();v.put("message",id);v.put("ordinal",part.index);v.put("tp_ref",part.reference);v.put("state",SENDING);db.insertOrThrow("parts",null,v);}db.setTransactionSuccessful();notifyChanged();return id;
         }finally{db.endTransaction();}
     }
     private static long insertMessage(SQLiteDatabase db,int sub,boolean out,String peer,String text,String state,long time){
@@ -56,7 +60,7 @@ public final class SmsStore extends SQLiteOpenHelper {
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             String old=null;try(Cursor c=db.rawQuery("SELECT state FROM parts WHERE message=? AND ordinal=?",new String[]{""+id,""+ordinal})){if(c.moveToFirst())old=c.getString(0);}
             if(old==null || DELIVERED.equals(old) || (FAILED.equals(old) && !detail.startsWith("TP status")) || (ACCEPTED.equals(old) && (WAITING.equals(state)||UNKNOWN.equals(state)||(FAILED.equals(state) && !detail.startsWith("TP status")))))return;
-            ContentValues v=new ContentValues();v.put("state",state);v.put("detail",detail);db.update("parts",v,"message=? AND ordinal=?",new String[]{""+id,""+ordinal});aggregate(db,id);db.setTransactionSuccessful();
+            ContentValues v=new ContentValues();v.put("state",state);v.put("detail",detail);db.update("parts",v,"message=? AND ordinal=?",new String[]{""+id,""+ordinal});aggregate(db,id);db.setTransactionSuccessful();notifyChanged();
         }finally{db.endTransaction();}
     }
     private static void aggregate(SQLiteDatabase db,long id){
@@ -83,7 +87,7 @@ public final class SmsStore extends SQLiteOpenHelper {
                 try(Cursor c=db.rawQuery("SELECT ordinal,text FROM fragments WHERE "+where+" ORDER BY ordinal",key)){while(c.moveToNext()){count++;body.append(c.getString(1));}}
                 if(count==deliver.total){id=insertMessage(db,subscription,false,deliver.sender,body.toString(),"Received",now);db.delete("fragments",where,key);}
             }
-            ContentValues seen=new ContentValues();seen.put("subscription",subscription);seen.put("digest",digest);seen.put("time",now);db.insertOrThrow("received",null,seen);db.setTransactionSuccessful();return id;
+            ContentValues seen=new ContentValues();seen.put("subscription",subscription);seen.put("digest",digest);seen.put("time",now);db.insertOrThrow("received",null,seen);db.setTransactionSuccessful();if(id>=0)notifyChanged();return id;
         }finally{db.endTransaction();}
     }
     public synchronized void statusReport(int subscription,SmsCodec.Deliver report,byte[] tpdu){

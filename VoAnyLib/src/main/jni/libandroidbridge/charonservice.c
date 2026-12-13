@@ -41,14 +41,15 @@
 #include <daemon.h>
 #include <ipsec.h>
 #include <library.h>
+#include <threading/mutex.h>
 #include <threading/thread.h>
 
 #define ANDROID_DEBUG_LEVEL 1
-#define ANDROID_RETRASNMIT_TRIES 3
-#define ANDROID_RETRANSMIT_TIMEOUT 2.0
+#define ANDROID_RETRASNMIT_TRIES 5
+#define ANDROID_RETRANSMIT_TIMEOUT 1.5
 #define ANDROID_RETRANSMIT_BASE 1.4
-#define ANDROID_KEEPALIVE_INTERVAL 45
-#define ANDROID_KEEPALIVE_DPD_MARGIN 20
+#define ANDROID_KEEPALIVE_INTERVAL 25
+#define ANDROID_KEEPALIVE_DPD_MARGIN 15
 
 typedef struct private_charonservice_t private_charonservice_t;
 
@@ -96,6 +97,11 @@ struct private_charonservice_t {
 	 * Sockets that were bypassed and we keep track for
 	 */
 	linked_list_t *sockets;
+
+	/**
+	 * Mutex protecting tracked sockets list
+	 */
+	mutex_t *sockets_mutex;
 };
 
 /**
@@ -247,15 +253,6 @@ failed:
 	return FALSE;
 }
 
-CALLBACK(bypass_single_socket_cb, void,
-	intptr_t fd, va_list args)
-{
-	private_charonservice_t *this;
-
-	VA_ARGS_VGET(args, this);
-	bypass_single_socket(this, fd);
-}
-
 METHOD(charonservice_t, bypass_socket, bool,
 	private_charonservice_t *this, int fd, bool track_fd)
 {
@@ -263,12 +260,48 @@ METHOD(charonservice_t, bypass_socket, bool,
 	{
 		if (track_fd)
 		{
+			this->sockets_mutex->lock(this->sockets_mutex);
 			this->sockets->insert_last(this->sockets, (void*)(intptr_t)fd);
+			this->sockets_mutex->unlock(this->sockets_mutex);
 		}
 		return bypass_single_socket(this, fd);
 	}
-	this->sockets->invoke_function(this->sockets, bypass_single_socket_cb, this);
-	return TRUE;
+	/* Snapshot tracked fds under lock so JNI rebind never holds sockets_mutex */
+	int count = 0;
+	int *fds = NULL;
+	this->sockets_mutex->lock(this->sockets_mutex);
+	count = this->sockets->get_count(this->sockets);
+	if (count > 0)
+	{
+		fds = malloc(sizeof(int) * count);
+		if (fds)
+		{
+			enumerator_t *enumerator = this->sockets->create_enumerator(this->sockets);
+			void *item;
+			int i = 0;
+			while (enumerator->enumerate(enumerator, &item) && i < count)
+			{
+				fds[i++] = (int)(intptr_t)item;
+			}
+			count = i;
+			enumerator->destroy(enumerator);
+		}
+		else
+		{
+			count = 0;
+		}
+	}
+	this->sockets_mutex->unlock(this->sockets_mutex);
+	bool any_ok = (count == 0);
+	for (int i = 0; i < count; i++)
+	{
+		if (bypass_single_socket(this, fds[i]))
+		{
+			any_ok = TRUE;
+		}
+	}
+	free(fds);
+	return any_ok;
 }
 
 /**
@@ -519,6 +552,8 @@ static void set_options(char *logfile, jboolean ipv6)
 					"charon.close_ike_on_child_failure", TRUE);
 	lib->settings->set_bool(lib->settings,
 					"charon.check_current_path", TRUE);
+	lib->settings->set_bool(lib->settings,
+					"charon.prefer_best_path", TRUE);
 	/* setting the source address breaks the VpnService.protect() function which
 	 * uses SO_BINDTODEVICE internally.  the addresses provided to the kernel as
 	 * auxiliary data have precedence over this option causing a routing loop if
@@ -528,10 +563,12 @@ static void set_options(char *logfile, jboolean ipv6)
 	 * information */
 	lib->settings->set_bool(lib->settings,
 					"charon.plugins.socket-default.set_source", FALSE);
-	/* the Linux kernel only supports UDP encap for IPv6 since 5.8, so let's use
-	 * IPv6 only if requested, to avoid issues with older dual-stack servers */
+	/* Always open IPv6 sockets in addition to IPv4 so MOBIKE can seamlessly roam
+	 * across address families when peers advertise additional IPv4/IPv6 addresses.
+	 * socket-default gracefully disables IPv6 if the kernel rejects socket creation. */
+	(void)ipv6;
 	lib->settings->set_bool(lib->settings,
-					"charon.plugins.socket-default.use_ipv6", ipv6);
+					"charon.plugins.socket-default.use_ipv6", TRUE);
 
 #ifdef USE_BYOD
 	lib->settings->set_str(lib->settings,
@@ -585,6 +622,7 @@ static void charonservice_init(JNIEnv *env, jobject service, jobject builder,
 		.builder = vpnservice_builder_create(builder),
 		.network_manager = network_manager_create(service),
 		.sockets = linked_list_create(),
+		.sockets_mutex = mutex_create(MUTEX_TYPE_DEFAULT),
 		.vpn_service = (*env)->NewGlobalRef(env, service),
 	);
 	charonservice = &this->public;
@@ -618,6 +656,7 @@ static void charonservice_deinit(JNIEnv *env)
 
 	this->network_manager->destroy(this->network_manager);
 	this->sockets->destroy(this->sockets);
+	this->sockets_mutex->destroy(this->sockets_mutex);
 	this->builder->destroy(this->builder);
 	this->creds->destroy(this->creds);
 	this->attr->destroy(this->attr);

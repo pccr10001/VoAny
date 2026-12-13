@@ -38,7 +38,7 @@ typedef struct network_manager_t network_manager_t;
  * @param data					data supplied during registration
  * @param disconnected			TRUE if currently disconnected
  */
-typedef void (*connectivity_cb_t)(void *data, bool disconnected);
+typedef void (*connectivity_cb_t)(void *data, bool disconnected, uint64_t generation);
 
 /**
  * NetworkManager, used to listen for network changes.

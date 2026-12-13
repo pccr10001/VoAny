@@ -6,12 +6,15 @@ import java.net.SocketTimeoutException;
 /** RFC 3261 non-INVITE client transaction, timers E/F and response correlation. */
 public final class SipTransaction {
     public static SipMessage exchange(SipTransport transport, SipMessage request) throws IOException {
+        return exchange(transport, request, 32_000L);
+    }
+    public static SipMessage exchange(SipTransport transport, SipMessage request, long timeoutMs) throws IOException {
         SipTransport scoped=transport.forCall(request.first("Call-ID"));
-        try{return exchangeScoped(scoped,request);}
+        try{return exchangeScoped(scoped,request,timeoutMs);}
         finally{if(scoped!=transport)scoped.close();}
     }
-    private static SipMessage exchangeScoped(SipTransport transport,SipMessage request)throws IOException {
-        long deadline = System.nanoTime() + 32_000_000_000L;
+    private static SipMessage exchangeScoped(SipTransport transport,SipMessage request,long timeoutMs)throws IOException {
+        long deadline = System.nanoTime() + Math.max(1000L, timeoutMs) * 1_000_000L;
         long nextSend = System.nanoTime(); int interval = 500;
         boolean reliable = transport.protocol().equals("TCP"), provisional = false, sent = false;
         String branch = SipMessage.parameter(request.first("Via"), "branch");

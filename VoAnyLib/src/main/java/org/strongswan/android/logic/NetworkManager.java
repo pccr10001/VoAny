@@ -27,20 +27,58 @@ import android.net.LinkProperties;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 
+import org.voany.android.net.Lwip;
+import org.voany.android.net.NetworkPaths;
+
 import java.util.LinkedList;
 
 public class NetworkManager extends BroadcastReceiver implements Runnable
 {
+	private static final class Event
+	{
+		final boolean connected;
+		final long generation;
+		Event(boolean connected, long generation)
+		{
+			this.connected = connected;
+			this.generation = generation;
+		}
+	}
+
 	private final Context mContext;
 	private volatile boolean mRegistered;
 	private ConnectivityManager.NetworkCallback mCallback;
+	private boolean mCallbackRegistered;
 	private Thread mEventNotifier;
-    private static volatile NetworkManager activeManager;
-    public static void requestPathCheck(){
-        NetworkManager manager=activeManager;
-        if(manager!=null)synchronized(manager){if(manager.mRegistered){manager.mEvents.clear();manager.mEvents.addLast(org.voany.android.net.Lwip.underlying!=null);manager.notifyAll();}}
-    }
-	private LinkedList<Boolean> mEvents = new LinkedList<>();
+	private static volatile NetworkManager activeManager;
+	/** When true, VoAnyService's NetworkPathTracker is the single owner of outer path selection. */
+	public static volatile boolean externallyManaged;
+	private long mFallbackGeneration;
+	private Network mLastFallbackNetwork;
+	private String mLastFallbackFingerprint = "";
+	private final LinkedList<Event> mEvents = new LinkedList<>();
+
+	public static void notifyPathChanged(boolean connected, long generation)
+	{
+		NetworkManager manager = activeManager;
+		if (manager != null)
+		{
+			synchronized (manager)
+			{
+				if (manager.mRegistered)
+				{
+					manager.mEvents.clear();
+					manager.mEvents.addLast(new Event(connected, generation));
+					manager.notifyAll();
+				}
+			}
+		}
+	}
+
+	public static void requestPathCheck()
+	{
+		notifyPathChanged(Lwip.underlying != null, System.nanoTime());
+	}
 
 	public NetworkManager(Context context)
 	{
@@ -50,100 +88,131 @@ public class NetworkManager extends BroadcastReceiver implements Runnable
 		{
 			mCallback = new ConnectivityManager.NetworkCallback()
 			{
-                @Override public void onLinkPropertiesChanged(Network network,LinkProperties properties){queuePathChange(null);}
-                @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities capabilities){queuePathChange(null);}
-				@Override
-				public void onAvailable(Network network)
-				{
-                    queuePathChange(null);
-				}
-
-				@Override
-				public void onLost(Network network)
-				{
-                    queuePathChange(network);
-				}
+				@Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { queuePathChange(null); }
+				@Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) { queuePathChange(null); }
+				@Override public void onAvailable(Network network) { queuePathChange(null); }
+				@Override public void onLost(Network network) { queuePathChange(network); }
 			};
 		}
 	}
 
-    private void queuePathChange(Network excluded){
-        ConnectivityManager cm=mContext.getSystemService(ConnectivityManager.class);
-        Network selected=org.voany.android.net.NetworkPaths.select(cm,excluded);
-        org.voany.android.net.Lwip.underlying=selected;
-        synchronized(this){mEvents.clear();mEvents.addLast(selected!=null);notifyAll();}
-    }
+	private void queuePathChange(Network excluded)
+	{
+		if (externallyManaged) return;
+		ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
+		Network selected = NetworkPaths.select(cm, excluded);
+		String fp = selected == null ? "" : NetworkPaths.stableFingerprint(cm.getLinkProperties(selected));
+		synchronized (this)
+		{
+			if (java.util.Objects.equals(selected, mLastFallbackNetwork) && fp.equals(mLastFallbackFingerprint))
+			{
+				return;
+			}
+			mLastFallbackNetwork = selected;
+			mLastFallbackFingerprint = fp;
+			Lwip.underlying = selected;
+			mFallbackGeneration++;
+			mEvents.clear();
+			mEvents.addLast(new Event(selected != null, mFallbackGeneration));
+			notifyAll();
+		}
+	}
 
 	public void Register()
 	{
-		mEvents.clear();
-		mRegistered = true;
-        activeManager=this;
-		mEventNotifier = new Thread(this);
-		mEventNotifier.start();
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+		synchronized (this)
 		{
-			ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
-			/* while we only get events for the VPN network via registerDefaultNetworkCallback,
-			 * the default capabilities in the builder include NetworkCapabilities.NET_CAPABILITY_NOT_VPN */
-			NetworkRequest.Builder builder = new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
-			cm.registerNetworkCallback(builder.build(), mCallback);
+			mEvents.clear();
+			mRegistered = true;
 		}
-		else
+		activeManager = this;
+		mEventNotifier = new Thread(this, "charon-netmgr");
+		mEventNotifier.start();
+		if (!externallyManaged)
 		{
-			registerLegacyReceiver();
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+			{
+				ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
+				NetworkRequest.Builder builder = new NetworkRequest.Builder()
+						.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+						.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+				cm.registerNetworkCallback(builder.build(), mCallback);
+				mCallbackRegistered = true;
+			}
+			else
+			{
+				registerLegacyReceiver();
+			}
 		}
 	}
 
 	@SuppressWarnings("deprecation")
 	private void registerLegacyReceiver()
 	{
-		/* deprecated since API level 28 */
 		mContext.registerReceiver(this, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
+		mCallbackRegistered = true;
 	}
 
 	public void Unregister()
 	{
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+		if (mCallbackRegistered)
 		{
-			ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
-			cm.unregisterNetworkCallback(mCallback);
-		}
-		else
-		{
-			mContext.unregisterReceiver(this);
+			mCallbackRegistered = false;
+			try
+			{
+				if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+				{
+					ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
+					cm.unregisterNetworkCallback(mCallback);
+				}
+				else
+				{
+					mContext.unregisterReceiver(this);
+				}
+			}
+			catch (Exception ignored)
+			{
+			}
 		}
 		mRegistered = false;
-        if(activeManager==this)activeManager=null;
+		if (activeManager == this) activeManager = null;
 		synchronized (this)
 		{
 			notifyAll();
 		}
 		try
 		{
-			mEventNotifier.join();
-			mEventNotifier = null;
+			if (mEventNotifier != null)
+			{
+				mEventNotifier.join();
+				mEventNotifier = null;
+			}
 		}
 		catch (InterruptedException e)
 		{
-			e.printStackTrace();
+			Thread.currentThread().interrupt();
 		}
 	}
 
-	@SuppressWarnings("deprecation")
 	public boolean isConnected()
 	{
-		/* deprecated since API level 29 */
+		if (externallyManaged)
+		{
+			return Lwip.underlying != null;
+		}
 		ConnectivityManager cm = (ConnectivityManager)mContext.getSystemService(Context.CONNECTIVITY_SERVICE);
-        return cm!=null && org.voany.android.net.NetworkPaths.select(cm,null)!=null;
+		return cm != null && NetworkPaths.select(cm, null) != null;
 	}
 
 	@Override
 	public void onReceive(Context context, Intent intent)
 	{
+		if (externallyManaged) return;
 		synchronized (this)
 		{
-			mEvents.addLast(isConnected());
+			mFallbackGeneration++;
+			mEvents.clear();
+			mEvents.addLast(new Event(isConnected(), mFallbackGeneration));
 			notifyAll();
 		}
 	}
@@ -153,7 +222,7 @@ public class NetworkManager extends BroadcastReceiver implements Runnable
 	{
 		while (mRegistered)
 		{
-			boolean connected;
+			Event event;
 
 			synchronized (this)
 			{
@@ -172,10 +241,10 @@ public class NetworkManager extends BroadcastReceiver implements Runnable
 				{
 					break;
 				}
-				connected = mEvents.removeFirst();
+				event = mEvents.removeFirst();
 			}
 			/* call the native parts without holding the lock */
-			networkChanged(!connected);
+			networkChanged(!event.connected, event.generation);
 		}
 	}
 
@@ -183,6 +252,7 @@ public class NetworkManager extends BroadcastReceiver implements Runnable
 	 * Notify the native parts about a network change
 	 *
 	 * @param disconnected true if no connection is available at the moment
+	 * @param generation monotonic path generation for MOBIKE verification
 	 */
-	public native void networkChanged(boolean disconnected);
+	public native void networkChanged(boolean disconnected, long generation);
 }

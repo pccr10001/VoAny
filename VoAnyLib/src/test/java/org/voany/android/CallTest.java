@@ -135,4 +135,35 @@ public class CallTest {
         SipMessage response=ImsSecurity.dialogReply(request,200);
         assertEquals(200,response.status());assertEquals("2 BYE",response.first("CSeq"));assertEquals(request.first("To"),response.first("To"));
     }
+    @Test public void hangupBeforeAnyProvisionalResponseTerminatesImmediately() throws Exception {
+        List<SipMessage> sent = new ArrayList<>();
+        List<String> states = new ArrayList<>();
+        int[] closes = {0};
+        OutgoingCall.Media media = new OutgoingCall.Media() {
+            public String offer() { return "v=0\r\n"; }
+            public void answer(byte[] b) { fail(); }
+            public void start() { fail(); }
+            public void close() { closes[0]++; }
+        };
+        SipTransport transport = new SipTransport() {
+            public void send(SipMessage m) { sent.add(m); }
+            public SipMessage receive(int timeout) throws java.io.IOException { throw new java.net.SocketTimeoutException(); }
+            public java.net.InetSocketAddress local() { return new java.net.InetSocketAddress("127.0.0.1", 5060); }
+            public String protocol() { return "UDP"; }
+            public void close() {}
+        };
+        OutgoingCall[] ref = new OutgoingCall[1];
+        ref[0] = new OutgoingCall(transport, "ims.example", "sip:me@ims.example", "488",
+                Collections.emptyList(), media, s -> {
+            states.add(s);
+            if ("Calling".equals(s)) ref[0].hangup();
+        });
+        long started = System.nanoTime();
+        ref[0].run();
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        assertTrue("Pre-provisional hangup must not stall for 120s, took " + elapsedMs + "ms", elapsedMs < 2000L);
+        assertEquals(1, closes[0]);
+        assertEquals(1, sent.size());
+        assertTrue(states.contains("Ended / cancelled"));
+    }
 }

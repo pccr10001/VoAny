@@ -1,1 +1,27 @@
-<resources><color name="voany_icon_background">#146B59</color></resources>
+<resources>
+    <color name="voany_icon_background">#0F766E</color>
+
+    <color name="voany_bg">#F5F8F7</color>
+    <color name="voany_surface">#FFFFFF</color>
+    <color name="voany_surface_subtle">#EBF1EF</color>
+    <color name="voany_outline">#DCE5E2</color>
+
+    <color name="voany_primary">#0F766E</color>
+    <color name="voany_primary_soft">#D5F2EC</color>
+    <color name="voany_on_primary">#FFFFFF</color>
+
+    <color name="voany_ink">#101C1A</color>
+    <color name="voany_muted">#5B6D69</color>
+
+    <color name="voany_ok">#15803D</color>
+    <color name="voany_ok_soft">#DCFCE7</color>
+    <color name="voany_warn">#B45309</color>
+    <color name="voany_warn_soft">#FEF3C7</color>
+    <color name="voany_err">#B91C1C</color>
+    <color name="voany_err_soft">#FEE2E2</color>
+    <color name="voany_idle">#475569</color>
+    <color name="voany_idle_soft">#E2E8F0</color>
+
+    <color name="voany_call_accept">#16A34A</color>
+    <color name="voany_call_decline">#DC2626</color>
+</resources>

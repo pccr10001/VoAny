@@ -54,16 +54,24 @@ struct private_network_manager_t {
 };
 
 JNI_METHOD(NetworkManager, networkChanged, void,
-	bool disconnected)
+	jboolean disconnected, jlong generation)
 {
 	private_network_manager_t *nm;
+	charonservice_t *svc = charonservice;
 
-	nm = (private_network_manager_t*)charonservice->get_network_manager(
-																charonservice);
+	if (!svc)
+	{
+		return;
+	}
+	nm = (private_network_manager_t*)svc->get_network_manager(svc);
+	if (!nm)
+	{
+		return;
+	}
 	nm->mutex->lock(nm->mutex);
 	if (nm->connectivity_cb.cb)
 	{
-		nm->connectivity_cb.cb(nm->connectivity_cb.data, disconnected);
+		nm->connectivity_cb.cb(nm->connectivity_cb.data, disconnected, (uint64_t)generation);
 	}
 	nm->mutex->unlock(nm->mutex);
 }

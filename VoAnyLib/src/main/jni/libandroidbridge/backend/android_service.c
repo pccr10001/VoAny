@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include "android_jni.h"
 #include "android_service.h"
@@ -30,6 +31,7 @@
 #include <library.h>
 #include <voany_lwip.h>
 #include <ipsec.h>
+#include <sa/task.h>
 #include <processing/jobs/callback_job.h>
 #include <threading/rwlock.h>
 #include <threading/thread.h>
@@ -86,7 +88,20 @@ struct private_android_service_t {
 	 * Whether to use the DNS proxy or not
 	 */
 	bool use_dns_proxy;
+
+	/**
+	 * Tracked outgoing INFORMATIONAL exchange for strict MOBIKE verification
+	 */
+	uint32_t pending_info_mid;
+	uint64_t pending_info_gen;
+	uint64_t pending_info_retransmit_gen;
+	bool pending_info_valid;
+	bool pending_info_is_update;
+	bool pending_info_has_natd;
 };
+
+static pthread_mutex_t active_service_lock = PTHREAD_MUTEX_INITIALIZER;
+static private_android_service_t *active_service = NULL;
 
 CALLBACK(send_esp, void,
 	void *data, esp_packet_t *packet, bool encap)
@@ -535,14 +550,185 @@ METHOD(listener_t, ike_rekey, bool,
 	return TRUE;
 }
 
-METHOD(listener_t, message, bool,
-    private_android_service_t *this, ike_sa_t *ike_sa, message_t *message,
-    bool incoming, bool plain)
+static bool has_mobike_task(ike_sa_t *ike_sa, task_queue_t queue)
 {
-    if(this->ike_sa==ike_sa && incoming && plain && !message->get_request(message) &&
-       message->get_exchange_type(message)==INFORMATIONAL && ike_sa->get_state(ike_sa)==IKE_ESTABLISHED)
-        voany_report_mobility(ike_sa->supports_extension(ike_sa, EXT_MOBIKE), TRUE);
-    return TRUE;
+	enumerator_t *enumerator;
+	task_t *task;
+	bool found = FALSE;
+
+	enumerator = ike_sa->create_task_enumerator(ike_sa, queue);
+	while (enumerator->enumerate(enumerator, &task))
+	{
+		if (task->get_type(task) == TASK_IKE_MOBIKE)
+		{
+			found = TRUE;
+			break;
+		}
+	}
+	enumerator->destroy(enumerator);
+	return found;
+}
+
+typedef struct {
+	private_android_service_t *service;
+	uint32_t ike_id;
+	uint64_t gen;
+} dpd_verify_t;
+
+CALLBACK(verify_dpd_complete, job_requeue_t,
+	dpd_verify_t *data)
+{
+	ike_sa_t *ike_sa;
+	bool verified = FALSE, mobike = FALSE;
+
+	pthread_mutex_lock(&active_service_lock);
+	if (data->service != active_service || !charonservice)
+	{
+		pthread_mutex_unlock(&active_service_lock);
+		return JOB_REQUEUE_NONE;
+	}
+	pthread_mutex_unlock(&active_service_lock);
+
+	ike_sa = charon->ike_sa_manager->checkout_by_id(charon->ike_sa_manager, data->ike_id);
+	if (ike_sa)
+	{
+		if (ike_sa->get_state(ike_sa) == IKE_ESTABLISHED &&
+			voany_mobility_get_generation() == data->gen &&
+			!has_mobike_task(ike_sa, TASK_QUEUE_ACTIVE) &&
+			!has_mobike_task(ike_sa, TASK_QUEUE_QUEUED))
+		{
+			mobike = ike_sa->supports_extension(ike_sa, EXT_MOBIKE);
+			verified = TRUE;
+		}
+		charon->ike_sa_manager->checkin(charon->ike_sa_manager, ike_sa);
+	}
+	if (verified)
+	{
+		DBG1(DBG_DMN, "VoAny MOBIKE path verified (same-IP DPD clean) gen=%llu",
+			 (unsigned long long)data->gen);
+		voany_report_mobility_event(mobike, VOANY_MOBILITY_VERIFIED, data->gen, 0);
+	}
+	return JOB_REQUEUE_NONE;
+}
+
+METHOD(listener_t, ike_update, bool,
+	private_android_service_t *this, ike_sa_t *ike_sa, host_t *local, host_t *remote)
+{
+	if (this->ike_sa == ike_sa)
+	{
+		DBG1(DBG_DMN, "VoAny MOBIKE outer endpoint updated: %#H -> %#H", local, remote);
+		voany_report_mobility_event(ike_sa->supports_extension(ike_sa, EXT_MOBIKE),
+									VOANY_MOBILITY_ENDPOINT_UPDATED,
+									voany_mobility_get_generation(), 0);
+	}
+	return TRUE;
+}
+
+METHOD(listener_t, message, bool,
+	private_android_service_t *this, ike_sa_t *ike_sa, message_t *message,
+	bool incoming, bool plain)
+{
+	if (this->ike_sa != ike_sa || !plain ||
+		message->get_exchange_type(message) != INFORMATIONAL ||
+		ike_sa->get_state(ike_sa) != IKE_ESTABLISHED)
+	{
+		return TRUE;
+	}
+
+	if (!incoming && message->get_request(message))
+	{
+		uint32_t mid = message->get_message_id(message);
+		uint64_t gen = voany_mobility_get_generation();
+		bool is_update = message->get_notify(message, UPDATE_SA_ADDRESSES) != NULL;
+		bool has_natd = message->get_notify(message, NAT_DETECTION_SOURCE_IP) != NULL;
+
+		this->lock->write_lock(this->lock);
+		this->pending_info_mid = mid;
+		this->pending_info_gen = gen;
+		this->pending_info_retransmit_gen = gen;
+		this->pending_info_is_update = is_update;
+		this->pending_info_has_natd = has_natd;
+		this->pending_info_valid = TRUE;
+		this->lock->unlock(this->lock);
+
+		if (is_update)
+		{
+			DBG1(DBG_DMN, "VoAny MOBIKE TX UPDATE_SA_ADDRESSES mid=%u gen=%llu",
+				 mid, (unsigned long long)gen);
+		}
+		return TRUE;
+	}
+
+	if (incoming && !message->get_request(message))
+	{
+		uint32_t mid = message->get_message_id(message);
+		uint64_t cur_gen = voany_mobility_get_generation();
+		bool mobike = ike_sa->supports_extension(ike_sa, EXT_MOBIKE);
+		uint32_t p_mid;
+		uint64_t p_gen, p_rtx_gen;
+		bool p_valid, p_is_update;
+
+		this->lock->read_lock(this->lock);
+		p_mid = this->pending_info_mid;
+		p_gen = this->pending_info_gen;
+		p_rtx_gen = this->pending_info_retransmit_gen;
+		p_valid = this->pending_info_valid;
+		p_is_update = this->pending_info_is_update;
+		this->lock->unlock(this->lock);
+
+		if (!p_valid || mid != p_mid || (p_gen != cur_gen && p_rtx_gen != cur_gen))
+		{
+			DBG1(DBG_DMN, "VoAny MOBIKE ignoring stale INFORMATIONAL reply mid=%u (expected mid=%u gen=%llu/%llu cur=%llu)",
+				 mid, p_mid, (unsigned long long)p_gen, (unsigned long long)p_rtx_gen, (unsigned long long)cur_gen);
+			return TRUE;
+		}
+		if (has_mobike_task(ike_sa, TASK_QUEUE_QUEUED))
+		{
+			DBG1(DBG_DMN, "VoAny MOBIKE ignoring reply mid=%u; newer MOBIKE roam queued", mid);
+			return TRUE;
+		}
+
+		host_t *dst = message->get_destination(message);
+		host_t *src = message->get_source(message);
+		host_t *me = ike_sa->get_my_host(ike_sa);
+		host_t *other = ike_sa->get_other_host(ike_sa);
+		bool endpoint_changed = (dst && me && !dst->equals(dst, me)) ||
+								(src && other && !src->equals(src, other));
+
+		if (endpoint_changed)
+		{
+			/* Round 1 routability check reply; ike_mobike will now send Round 2 UPDATE_SA_ADDRESSES */
+			DBG1(DBG_DMN, "VoAny MOBIKE probe reply mid=%u gen=%llu (awaiting UPDATE_SA_ADDRESSES)",
+				 mid, (unsigned long long)cur_gen);
+			voany_report_mobility_event(mobike, VOANY_MOBILITY_PROBE_OK, cur_gen, 0);
+		}
+		else if (p_is_update)
+		{
+			/* Round 2 UPDATE_SA_ADDRESSES response must carry COOKIE2 per RFC 4555 */
+			if (message->get_notify(message, COOKIE2) != NULL)
+			{
+				DBG1(DBG_DMN, "VoAny MOBIKE UPDATE_SA_ADDRESSES verified mid=%u gen=%llu",
+					 mid, (unsigned long long)cur_gen);
+				voany_report_mobility_event(mobike, VOANY_MOBILITY_VERIFIED, cur_gen, 1);
+			}
+			else
+			{
+				DBG1(DBG_DMN, "VoAny MOBIKE UPDATE_SA_ADDRESSES reply missing COOKIE2 mid=%u", mid);
+			}
+		}
+		else
+		{
+			/* Same-IP path check / DPD: wait briefly until ike_mobike->process_i finishes NAT-D evaluation */
+			dpd_verify_t *verify = malloc_thing(dpd_verify_t);
+			verify->service = this;
+			verify->ike_id = ike_sa->get_unique_id(ike_sa);
+			verify->gen = cur_gen;
+			lib->scheduler->schedule_job_ms(lib->scheduler,
+				(job_t*)callback_job_create((callback_job_cb_t)verify_dpd_complete,
+											verify, free, NULL), 30);
+		}
+	}
+	return TRUE;
 }
 
 METHOD(listener_t, ike_reestablish_post_redirect, bool,
@@ -606,7 +792,9 @@ METHOD(listener_t, child_updown, bool,
 	{
 		if (up)
 		{
-            voany_report_mobility(ike_sa->supports_extension(ike_sa, EXT_MOBIKE), FALSE);
+			voany_report_mobility_event(ike_sa->supports_extension(ike_sa, EXT_MOBIKE),
+										VOANY_MOBILITY_CAPABILITY,
+										voany_mobility_get_generation(), 0);
 			/* disable the hooks registered to catch initiation failures */
 			this->public.listener.ike_updown = NULL;
 			/* enable hooks to handle reauthentications */
@@ -709,6 +897,31 @@ METHOD(listener_t, alert, bool,
 					}
 				}
 				this->lock->unlock(this->lock);
+				break;
+			case ALERT_RETRANSMIT_SEND:
+			{
+				(void)va_arg(args, packet_t*);
+				uint32_t tries = va_arg(args, uint32_t);
+				uint64_t rtx_gen = voany_mobility_get_generation();
+				this->lock->write_lock(this->lock);
+				if (this->pending_info_valid)
+				{
+					this->pending_info_retransmit_gen = rtx_gen;
+				}
+				this->lock->unlock(this->lock);
+				DBG1(DBG_DMN, "VoAny IKE retransmit #%u on gen=%llu",
+					 tries, (unsigned long long)rtx_gen);
+				voany_report_mobility_event(ike_sa->supports_extension(ike_sa, EXT_MOBIKE),
+											VOANY_MOBILITY_RETRANSMIT,
+											rtx_gen, (int)tries);
+				break;
+			}
+			case ALERT_RETRANSMIT_SEND_TIMEOUT:
+				DBG1(DBG_DMN, "VoAny IKE retransmit timeout on gen=%llu",
+					 (unsigned long long)voany_mobility_get_generation());
+				voany_report_mobility_event(ike_sa->supports_extension(ike_sa, EXT_MOBIKE),
+											VOANY_MOBILITY_TIMEOUT,
+											voany_mobility_get_generation(), 0);
 				break;
 			default:
 				break;
@@ -877,6 +1090,7 @@ static job_requeue_t initiate(private_android_service_t *this)
 											  IKEV2_UDP_PORT);
 	ike.no_certreq = !this->settings->get_bool(this->settings,
 											   "connection.certreq", TRUE);
+	type = this->settings->get_str(this->settings, "connection.type", NULL);
 	ike_cfg = ike_cfg_create(&ike);
 	proposal = parse_proposal(this, PROTO_IKE, "connection.ike_proposal");
 	if (proposal)
@@ -892,8 +1106,6 @@ static job_requeue_t initiate(private_android_service_t *this)
 	peer_cfg = peer_cfg_create("android", ike_cfg, &peer);
 	peer_cfg->add_virtual_ip(peer_cfg, host_create_any(AF_INET));
 	peer_cfg->add_virtual_ip(peer_cfg, host_create_any(AF_INET6));
-
-	type = this->settings->get_str(this->settings, "connection.type", NULL);
 	/* local auth config */
 	if (streq("ikev2-cert", type) ||
 		streq("ikev2-cert-eap", type) ||
@@ -1005,6 +1217,12 @@ static job_requeue_t initiate(private_android_service_t *this)
 METHOD(android_service_t, destroy, void,
 	private_android_service_t *this)
 {
+	pthread_mutex_lock(&active_service_lock);
+	if (active_service == this)
+	{
+		active_service = NULL;
+	}
+	pthread_mutex_unlock(&active_service_lock);
 	charon->bus->remove_listener(charon->bus, &this->public.listener);
 	/* make sure the tun device is actually closed */
 	close_tun_device(this);
@@ -1026,6 +1244,7 @@ android_service_t *android_service_create(android_creds_t *creds,
 		.public = {
 			.listener = {
 				.message = _message,
+				.ike_update = _ike_update,
 				.ike_rekey = _ike_rekey,
 				.ike_reestablish_post = _ike_reestablish_post_redirect,
 				.ike_updown = _ike_updown,
@@ -1045,6 +1264,10 @@ android_service_t *android_service_create(android_creds_t *creds,
 	/* only allow queries for the VPN gateway */
 	this->dns_proxy->add_hostname(this->dns_proxy,
 			this->settings->get_str(this->settings, "connection.server", NULL));
+
+	pthread_mutex_lock(&active_service_lock);
+	active_service = this;
+	pthread_mutex_unlock(&active_service_lock);
 
 	charon->bus->add_listener(charon->bus, &this->public.listener);
 

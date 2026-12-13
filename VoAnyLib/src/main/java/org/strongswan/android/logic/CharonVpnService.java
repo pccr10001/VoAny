@@ -85,11 +85,31 @@ import androidx.preference.PreferenceManager;
 
 public class CharonVpnService extends VpnService implements Runnable, VpnStateService.VpnStateListener
 {
+    private static volatile CharonVpnService activeVpnService;
+    private volatile android.net.Network lastUnderlyingNetwork;
+
+    public static void updateUnderlyingNetwork(android.net.Network network) {
+        CharonVpnService svc = activeVpnService;
+        if (svc == null || org.voany.android.net.Lwip.selected) return;
+        if (java.util.Objects.equals(svc.lastUnderlyingNetwork, network)) return;
+        svc.lastUnderlyingNetwork = network;
+        try {
+            svc.setUnderlyingNetworks(network == null ? new android.net.Network[0] : new android.net.Network[]{network});
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to update VPN underlying network", e);
+        }
+    }
+
     public boolean protectTransport(int fd) {
-        if(!org.voany.android.net.Lwip.selected){
-            if(!protect(fd))return false;
-            android.net.Network network=org.voany.android.net.Lwip.underlying;
-            setUnderlyingNetworks(network==null ? null : new android.net.Network[]{network});
+        android.net.Network network = org.voany.android.net.Lwip.underlying;
+        if (!org.voany.android.net.Lwip.selected) {
+            if (!protect(fd)) return false;
+            if (!java.util.Objects.equals(lastUnderlyingNetwork, network)) {
+                lastUnderlyingNetwork = network;
+                try {
+                    setUnderlyingNetworks(network == null ? new android.net.Network[0] : new android.net.Network[]{network});
+                } catch (Exception ignored) {}
+            }
         }
         return org.voany.android.net.Lwip.bindOuter(fd);
     }
@@ -202,6 +222,7 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 	@Override
 	public void onCreate()
 	{
+        activeVpnService = this;
         org.voany.android.net.Lwip.selected=getSharedPreferences("voany",MODE_PRIVATE).getBoolean("lwip",true);
         if(org.voany.android.net.Lwip.selected)org.voany.android.net.Lwip.init();
 		mLogFile = getFilesDir().getAbsolutePath() + File.separator + LOG_FILE;
@@ -231,6 +252,7 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 	@Override
 	public void onDestroy()
 	{
+		if (activeVpnService == this) activeVpnService = null;
 		mTerminate = true;
 		setNextProfile(null);
 		try
@@ -398,7 +420,8 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 			public void run()
 			{
 				mShowNotification = true;
-				startForeground(VPN_STATE_NOTIFICATION_ID, buildNotification(false));
+				startForeground(org.voany.lib.VoAnyService.NOTIFICATION_ID,
+								org.voany.lib.VoAnyService.sharedForegroundNotification(CharonVpnService.this));
 			}
 		});
 	}
@@ -420,7 +443,8 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 				}
 				else
 				{
-					stopForeground(STOP_FOREGROUND_REMOVE);
+					stopForeground(org.voany.lib.VoAnyService.isForegroundOwner()
+								   ? STOP_FOREGROUND_DETACH : STOP_FOREGROUND_REMOVE);
 				}
 			}
 		});
@@ -564,7 +588,10 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 		if (mShowNotification)
 		{
 			NotificationManager manager = (NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
-			manager.notify(VPN_STATE_NOTIFICATION_ID, buildNotification(false));
+			if (!org.voany.lib.VoAnyService.isForegroundOwner())
+			{
+				manager.notify(org.voany.lib.VoAnyService.NOTIFICATION_ID, buildNotification(false));
+			}
 		}
 	}
 

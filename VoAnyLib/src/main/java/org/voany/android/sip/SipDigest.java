@@ -3,8 +3,10 @@ package org.voany.android.sip;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.util.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
-/** RFC 3310: AKA RES is a binary Digest password, never a hex string. */
+/** RFC 3310 (AKAv1-MD5) and RFC 4169 (AKAv2-MD5) IMS Digest authentication. */
 public final class SipDigest {
     public static Map<String, String> parameters(String input) {
         Map<String, String> result = new LinkedHashMap<>();
@@ -41,13 +43,15 @@ public final class SipDigest {
         return result;
     }
     public static final class Challenge {
-        public final String realm, nonce, qop, opaque;
+        public final String realm, nonce, qop, opaque, algorithm;
         public Challenge(String value) {
             if (!value.regionMatches(true, 0, "Digest ", 0, 7)) throw new IllegalArgumentException("Only Digest authentication is supported");
             Map<String, String> p = parameters(value);
             realm = required(p, "realm"); nonce = required(p, "nonce"); opaque = p.get("opaque");
-            if (!"AKAv1-MD5".equalsIgnoreCase(p.get("algorithm")))
-                throw new IllegalArgumentException("IMS requires supported algorithm AKAv1-MD5");
+            String alg = p.get("algorithm");
+            if ("AKAv1-MD5".equalsIgnoreCase(alg)) algorithm = "AKAv1-MD5";
+            else if ("AKAv2-MD5".equalsIgnoreCase(alg)) algorithm = "AKAv2-MD5";
+            else throw new IllegalArgumentException("IMS requires supported algorithm AKAv1-MD5 or AKAv2-MD5");
             String offered = p.get("qop");
             String selected = null;
             if (offered != null) {
@@ -64,6 +68,27 @@ public final class SipDigest {
             catch (IllegalArgumentException e) { throw new IllegalArgumentException("Invalid IMS AKA nonce"); }
             if (data.length < 32) { Arrays.fill(data, (byte)0); throw new IllegalArgumentException("IMS nonce must contain RAND and AUTN"); }
             return data;
+        }
+    }
+    /** RFC 4169 Section 3.2: password = Base64(HMAC-MD5(RES || IK || CK, "http-digest-akav2-password")). */
+    public static byte[] akav2Password(byte[] res, byte[] ik, byte[] ck) {
+        if (res == null || res.length == 0 || ik == null || ik.length != 16 || ck == null || ck.length != 16)
+            throw new IllegalArgumentException("Invalid AKA key material for AKAv2-MD5");
+        byte[] key = new byte[res.length + ik.length + ck.length];
+        byte[] macBytes = null;
+        try {
+            System.arraycopy(res, 0, key, 0, res.length);
+            System.arraycopy(ik, 0, key, res.length, ik.length);
+            System.arraycopy(ck, 0, key, res.length + ik.length, ck.length);
+            Mac hmac = Mac.getInstance("HmacMD5");
+            hmac.init(new SecretKeySpec(key, "HmacMD5"));
+            macBytes = hmac.doFinal("http-digest-akav2-password".getBytes(StandardCharsets.US_ASCII));
+            return Base64.getEncoder().encode(macBytes);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            Arrays.fill(key, (byte)0);
+            if (macBytes != null) Arrays.fill(macBytes, (byte)0);
         }
     }
     private static String required(Map<String,String> p, String key) {
@@ -88,7 +113,7 @@ public final class SipDigest {
                                        String nc, String cnonce, String auts) {
         String value = "Digest username=" + quote(username) + ", realm=" + quote(c.realm)
                 + ", nonce=" + quote(c.nonce) + ", uri=" + quote(uri)
-                + ", response=" + quote(response) + ", algorithm=AKAv1-MD5";
+                + ", response=" + quote(response) + ", algorithm=" + c.algorithm;
         if (c.opaque != null) value += ", opaque=" + quote(c.opaque);
         if (c.qop != null && auts == null) value += ", qop=" + c.qop + ", nc=" + nc + ", cnonce=" + quote(cnonce);
         if (auts != null) value += ", auts=" + quote(auts);

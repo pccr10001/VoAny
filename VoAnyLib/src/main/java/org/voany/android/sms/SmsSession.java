@@ -18,6 +18,7 @@ public final class SmsSession implements Closeable {
     private final ImsRegistration registration;
     private final int subscription;
     private final String defaultSmsc;
+    private final String simPsiSmsc;
     private final SmsStore store;
     private final ExecutorService sender=Executors.newSingleThreadExecutor(),receiver=Executors.newSingleThreadExecutor(),acknowledger=Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor();
@@ -30,10 +31,13 @@ public final class SmsSession implements Closeable {
         Pending(long message,int part){this.message=message;this.part=part;}
     }
     public SmsSession(Context c,ImsRegistration registration,int subscription,String smsc){
-        context=c.getApplicationContext();this.registration=registration;this.subscription=subscription;defaultSmsc=smsc;store=SmsStore.get(c);
+        this(c,registration,subscription,smsc,"");
+    }
+    public SmsSession(Context c,ImsRegistration registration,int subscription,String smsc,String psiSmsc){
+        context=c.getApplicationContext();this.registration=registration;this.subscription=subscription;defaultSmsc=smsc;simPsiSmsc=psiSmsc==null ? "" : psiSmsc.trim();store=SmsStore.get(c);
     }
     public static String gateway(String value){
-        if(value==null || !value.matches("sips?:[^\\s<>\"\\\\]+"))throw new IllegalArgumentException("Enter a SIP URI for SMSC / IP-SM-GW");return value;
+        if(value==null || !value.matches("(?:sips?|tel):[^\\s<>\"\\\\]+"))throw new IllegalArgumentException("Enter a SIP or tel URI for SMSC / IP-SM-GW");return value;
     }
     private SharedPreferences preferences(){return context.getSharedPreferences("voany",Context.MODE_PRIVATE);}
     private void ready(){if(closed || !registration.isRegistered())throw new IllegalStateException("Register IMS before sending SMS");}
@@ -44,8 +48,13 @@ public final class SmsSession implements Closeable {
             try{
                 ready();String smsc=preferences().getString("smsc."+subscription,"").trim();if(smsc.isEmpty())smsc=defaultSmsc;
                 smsc=SmsCodec.number(smsc);
-                String target=preferences().getString("smsGateway."+subscription,"").trim();
-                if(target.isEmpty())target="sip:"+smsc+"@"+registration.identity().domain+";user=phone";gateway(target);
+                String customGateway=preferences().getString("smsGateway."+subscription,"").trim();
+                String domain=registration.identity().domain;
+                // 3GPP TS 24.341 Section 5.3.1.2: prefer custom gateway > SIM EF_PSISMSC > sip:<smsc>@<domain>
+                String target=!customGateway.isEmpty() ? customGateway
+                        : (!simPsiSmsc.isEmpty() ? simPsiSmsc : "sip:"+smsc+"@"+domain);
+                gateway(target);
+                SipTransport smsTransport=registration.transport();
                 int concat=new java.security.SecureRandom().nextInt(256);
                 int count=SmsCodec.submit(destination,text,concat,0,deliveryReport).size();
                 parts=SmsCodec.submit(destination,text,concat,store.reserveReferences(subscription,count),deliveryReport);
@@ -54,8 +63,27 @@ public final class SmsSession implements Closeable {
                     ready();Pending p=new Pending(id,part.index);int ref=allocate(p);
                     attempted=part.index;
                     try{
-                        SipMessage response=SipTransaction.exchange(registration.transport(),request(target,SmsCodec.data(ref,smsc,part.tpdu),null));
-                        if(response.status()!=200 && response.status()!=202){if(!p.complete)finish(ref,p,SmsStore.FAILED,"SIP "+response.status());throw new IOException("SMS MESSAGE rejected: SIP "+response.status());}
+                        byte[] rpData=SmsCodec.data(ref,smsc,part.tpdu);
+                        SipMessage response=SipTransaction.exchange(smsTransport,requestOn(smsTransport,target,rpData,null));
+                        // Single 3GPP fallback: if sip:<smsc>@<domain> is rejected (501/404/488), try ;user=phone once.
+                        if((response.status()==501 || response.status()==404 || response.status()==488)
+                                && customGateway.isEmpty() && simPsiSmsc.isEmpty() && part.index==1){
+                            String altTarget="sip:"+smsc+"@"+domain+";user=phone";
+                            SipMessage retry=SipTransaction.exchange(smsTransport,requestOn(smsTransport,altTarget,rpData,null));
+                            if(retry.status()==200 || retry.status()==202){
+                                response=retry;target=altTarget;
+                                Log.i("VoAnySms","MO MESSAGE succeeded with ;user=phone");
+                            }
+                        }
+                        if(response.status()!=200 && response.status()!=202){
+                            String diag=describeRejection(response,target,smsTransport);
+                            Log.w("VoAnySms","MO MESSAGE rejected / "+diag);
+                            String reason=response.status()==501
+                                    ? "SIP 501 (carrier IMS does not allow MO SMS over IP)"
+                                    : "SIP "+response.status();
+                            if(!p.complete)finish(ref,p,SmsStore.FAILED,reason);
+                            throw new IOException("SMS MESSAGE rejected: "+reason);
+                        }
                         if(!p.complete)store.part(id,part.index,SmsStore.WAITING,"SIP "+response.status()+"; awaiting RP-ACK");
                         timer.schedule(()->finish(ref,p,SmsStore.UNKNOWN,"RP acknowledgement timed out"),120,TimeUnit.SECONDS);
                         Log.i("VoAnySms","MO MESSAGE SIP "+response.status()+" / part "+part.index+" of "+parts.size());
@@ -97,7 +125,8 @@ public final class SmsSession implements Closeable {
                 channel.send(ImsSecurity.dialogReply(request,200));return;
             }
             if(rp.type!=1){channel.send(ImsSecurity.dialogReply(request,400));return;}
-            String target=fromUri(request.first("From"));byte[] response;long received=-1;
+            // 3GPP TS 24.341 Section 5.3.1.3: reply to P-Asserted-Identity (fallback to From).
+            String target=replyTarget(request);byte[] response;long received=-1;
             try{
                 SmsCodec.Deliver deliver=SmsCodec.deliver(rp.tpdu);
                 if(deliver.statusReport)store.statusReport(subscription,deliver,rp.tpdu);else received=store.receive(subscription,deliver,rp.tpdu);
@@ -113,6 +142,12 @@ public final class SmsSession implements Closeable {
         }catch(IllegalArgumentException e){try{if(!replied)channel.send(ImsSecurity.dialogReply(request,400));}catch(IOException ignored){}}
         catch(Exception e){Log.i("VoAnySms","Receive failed: "+e.getClass().getSimpleName());try{if(!replied)channel.send(ImsSecurity.dialogReply(request,500));}catch(IOException ignored){}}
     }
+    private String replyTarget(SipMessage request){
+        for(String pai:request.values("P-Asserted-Identity")){
+            try{return fromUri(pai);}catch(IllegalArgumentException ignored){}
+        }
+        return fromUri(request.first("From"));
+    }
     private String fromUri(String value){
         if(value==null)throw new IllegalArgumentException("MESSAGE missing From");int left=value.indexOf('<'),right=value.indexOf('>');
         String uri=left>=0 && right>left ? value.substring(left+1,right) : value.split(";",2)[0].trim();
@@ -120,21 +155,41 @@ public final class SmsSession implements Closeable {
         return gateway(uri);
     }
     public SipMessage request(String target,byte[] body,String replyTo){
-        ready();gateway(target);SipTransport transport=registration.transport();
-        InetSocketAddress local=transport instanceof SipSecurityTransport ? ((SipSecurityTransport)transport).contactLocal() : transport.local();
+        return requestOn(registration.transport(),target,body,replyTo);
+    }
+    private SipMessage requestOn(SipTransport transport,String target,byte[] body,String replyTo){
+        ready();gateway(target);
+        InetSocketAddress local=transport instanceof SipSecurityTransport ? ((SipSecurityTransport)transport).contactLocal()
+                : (registration.transport() instanceof SipSecurityTransport ? ((SipSecurityTransport)registration.transport()).contactLocal() : transport.local());
         String host=local.getAddress().getHostAddress();if(host.contains(":"))host="["+host+"]";
         String identity=registration.identity().impu;
         for(String associated:registration.result().associatedUris){java.util.regex.Matcher m=java.util.regex.Pattern.compile("<(sip:[^>]+)>").matcher(associated);if(m.find()){identity=m.group(1);break;}}
         List<SipMessage.Header> h=new ArrayList<>();
-        add(h,"Via","SIP/2.0/"+transport.protocol()+" "+host+":"+local.getPort()+";branch=z9hG4bK"+UUID.randomUUID()+";rport");
-        add(h,"Max-Forwards","70");add(h,"From","<"+identity+">;tag="+UUID.randomUUID());add(h,"To","<"+target+">");
+        add(h,"Via","SIP/2.0/"+transport.protocol()+" "+host+":"+local.getPort()+";branch=z9hG4bK"+UUID.randomUUID().toString().replace("-","")+";rport");
+        add(h,"Max-Forwards","70");add(h,"From","<"+identity+">;tag="+UUID.randomUUID().toString().replace("-",""));add(h,"To","<"+target+">");
         add(h,"Call-ID",UUID.randomUUID().toString());add(h,"CSeq","1 MESSAGE");
         for(String route:registration.result().serviceRoutes)add(h,"Route",route);
         add(h,"P-Preferred-Identity","<"+identity+">");add(h,"P-Access-Network-Info","IEEE-802.11");
-        add(h,"Request-Disposition","no-fork");add(h,"Accept","application/vnd.3gpp.sms");add(h,"Content-Type","application/vnd.3gpp.sms");
-        if(transport instanceof SipSecurityTransport){String verify=((SipSecurityTransport)transport).securityVerify();if(verify!=null){add(h,"Security-Verify",verify);add(h,"Supported","sec-agree");add(h,"Require","sec-agree");add(h,"Proxy-Require","sec-agree");}}
+        add(h,"Content-Type","application/vnd.3gpp.sms");
+        SipTransport secSource=transport instanceof SipSecurityTransport ? transport : registration.transport();
+        if(secSource instanceof SipSecurityTransport){String verify=((SipSecurityTransport)secSource).securityVerify();if(verify!=null){add(h,"Security-Verify",verify);add(h,"Supported","sec-agree");add(h,"Require","sec-agree");add(h,"Proxy-Require","sec-agree");}}
         if(replyTo!=null)add(h,"In-Reply-To",replyTo);
         add(h,"User-Agent","VoAny/0.2");return new SipMessage("MESSAGE "+target+" SIP/2.0",h,body);
+    }
+    private String describeRejection(SipMessage response,String target,SipTransport tr){
+        StringBuilder sb=new StringBuilder(sanitize(response.startLine));
+        sb.append(" [").append(tr.protocol()).append("]");
+        for(SipMessage.Header hdr:response.headers){
+            String k=hdr.name;
+            if("Call-ID".equalsIgnoreCase(k) || "CSeq".equalsIgnoreCase(k) || "Content-Length".equalsIgnoreCase(k))continue;
+            sb.append(" | ").append(k).append("=").append(sanitize(hdr.value));
+        }
+        sb.append(" | target=").append(sanitize(target)).append(" | routes=").append(registration.result().serviceRoutes.size());
+        return sb.toString();
+    }
+    private static String sanitize(String value){
+        if(value==null)return "";
+        return value.replaceAll("[\\r\\n]+"," ").replaceAll("\\+?[0-9]{6,}","[num]").trim();
     }
     private static void add(List<SipMessage.Header> h,String key,String value){h.add(new SipMessage.Header(key,value));}
     private void notifyMessage(){

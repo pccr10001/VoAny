@@ -6,10 +6,17 @@ android {
         applicationId 'li.power.app.voany'
         minSdk 31
         targetSdk 36
-        versionCode 92
-        versionName '0.2.0'
+        versionCode 93
+        versionName '0.3.0'
         testInstrumentationRunner 'li.power.app.voany.SmsInstrumentation'
     }
-    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
 }
-dependencies { implementation project(':VoAnyLib') }
+dependencies {
+    implementation project(':VoAnyLib')
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'com.google.android.material:material:1.12.0'
+}

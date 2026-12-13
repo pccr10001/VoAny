@@ -1,9 +1,29 @@
 <resources>
-    <style name="VoAnyTheme" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans-serif</item>
-        <item name="android:colorAccent">#146B59</item>
+    <style name="VoAnyTheme" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/voany_primary</item>
+        <item name="colorOnPrimary">@color/voany_on_primary</item>
+        <item name="colorPrimaryContainer">@color/voany_primary_soft</item>
+        <item name="colorOnPrimaryContainer">@color/voany_ink</item>
+        <item name="colorSecondary">@color/voany_primary</item>
+        <item name="colorSurface">@color/voany_surface</item>
+        <item name="colorSurfaceVariant">@color/voany_surface_subtle</item>
+        <item name="colorOnSurface">@color/voany_ink</item>
+        <item name="colorOnSurfaceVariant">@color/voany_muted</item>
+        <item name="colorOutline">@color/voany_outline</item>
+        <item name="android:colorBackground">@color/voany_bg</item>
+        <item name="android:windowBackground">@color/voany_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:windowBackground">#F6F4EC</item>
+    </style>
+
+    <style name="VoAnyCallTheme" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#2DD4BF</item>
+        <item name="android:windowBackground">#081412</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
 </resources>

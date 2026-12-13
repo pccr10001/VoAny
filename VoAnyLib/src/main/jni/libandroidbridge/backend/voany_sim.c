@@ -5,8 +5,9 @@
 #include <threading/mutex.h>
 
 static jclass bridge;
-static jmethodID authenticate_method, pcscf_method, inner_method, mobility_method, inner_reset_method;
+static jmethodID authenticate_method, pcscf_method, inner_method, mobility_method, mobility_event_method, inner_reset_method;
 static mutex_t *aka_lock;
+static uint64_t mobility_generation;
 static char cached_rand[16], cached_auts[14];
 static bool has_auts;
 
@@ -105,7 +106,9 @@ void voany_sim_init(JNIEnv *env)
     pcscf_method = (*env)->GetStaticMethodID(env, bridge, "onPcscf", "(Ljava/lang/String;)V");
     inner_method = (*env)->GetStaticMethodID(env, bridge, "onInnerAddress", "(Ljava/lang/String;)V");
     mobility_method = (*env)->GetStaticMethodID(env, bridge, "onIkeMobility", "(ZZ)V");
+    mobility_event_method = (*env)->GetStaticMethodID(env, bridge, "onIkeMobilityEvent", "(ZIJI)V");
     inner_reset_method = (*env)->GetStaticMethodID(env, bridge, "beginInnerAddresses", "()V");
+    __atomic_store_n(&mobility_generation, 0, __ATOMIC_SEQ_CST);
     aka_lock = mutex_create(MUTEX_TYPE_DEFAULT);
 }
 
@@ -143,10 +146,33 @@ void voany_report_address(host_t *host, bool pcscf)
 void voany_report_mobility(bool supported, bool response)
 {
     JNIEnv *env;
+    if (!bridge || !mobility_method) return;
     androidjni_attach_thread(&env);
     (*env)->CallStaticVoidMethod(env, bridge, mobility_method, supported, response);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     androidjni_detach_thread();
+}
+
+void voany_report_mobility_event(bool supported, int event_type, uint64_t generation, int detail)
+{
+    JNIEnv *env;
+    if (!bridge || !mobility_event_method) return;
+    androidjni_attach_thread(&env);
+    (*env)->CallStaticVoidMethod(env, bridge, mobility_event_method,
+                                 (jboolean)supported, (jint)event_type,
+                                 (jlong)generation, (jint)detail);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    androidjni_detach_thread();
+}
+
+void voany_mobility_set_generation(uint64_t generation)
+{
+    __atomic_store_n(&mobility_generation, generation, __ATOMIC_SEQ_CST);
+}
+
+uint64_t voany_mobility_get_generation(void)
+{
+    return __atomic_load_n(&mobility_generation, __ATOMIC_SEQ_CST);
 }
 
 void voany_reset_inner_addresses(void)

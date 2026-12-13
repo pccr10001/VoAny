@@ -36,6 +36,8 @@ public final class SipInbox {
         replies.entrySet().removeIf(e->System.nanoTime()>=e.getValue().expires);
         Cached cached=message.status()==0 ? replies.get(key(message)) : null;
         if(cached!=null){channel.send(cached.message);return true;}
+        String id=message.first("Call-ID");
+        if(message.status()==0 && id!=null && dialogs.containsKey(id))return false;
         SipTransport tracked=new SipTransport(){
             public void send(SipMessage m)throws IOException{
                 channel.send(m);
@@ -54,12 +56,17 @@ public final class SipInbox {
     }
     public void dispatch(SipMessage message,SipTransport channel) throws IOException {
         if(route(message,channel))return;
+        String id=message.first("Call-ID");BlockingQueue<SipMessage> dialog=id==null ? null : dialogs.get(id);
+        if(dialog!=null && message.status()==0){
+            if(!message.startLine.startsWith("ACK ")){if(requestChannels.size()>=128)requestChannels.clear();requestChannels.put(key(message),channel);}
+            if(!dialog.offer(message))throw new IOException("SIP inbox overflow");
+            return;
+        }
         if(message.status()==0 && !message.startLine.startsWith("BYE ")) {
             if(!message.startLine.startsWith("ACK "))channel.send(ImsSecurity.reply(message));
             return;
         }
         if(message.status()==0){if(requestChannels.size()>=128)requestChannels.clear();requestChannels.put(key(message),channel);}
-        String id=message.first("Call-ID");BlockingQueue<SipMessage> dialog=id==null ? null : dialogs.get(id);
         finishedDialogs.entrySet().removeIf(e->System.nanoTime()>=e.getValue());
         if(dialog==null && message.status()!=0 && id!=null && finishedDialogs.containsKey(id))return;
         if(!(dialog==null ? messages : dialog).offer(message))throw new IOException("SIP inbox overflow");

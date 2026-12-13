@@ -4,11 +4,13 @@ VoAny is an Android app for IMS calls and messaging. It uses Shizuku to perform 
 
 ## Features
 
-- Outgoing and incoming calls with Android Telecom integration.
-- SMS over IMS, with messaging and contacts screens.
-- SIM selection, connection status, and a background connection service.
-- Selectable lwIP userspace or Android VPN backend, IPv4 / IPv6 support, and MOBIKE network migration.
-- Advanced settings for ePDG, SMSC, and connection options.
+- **Material 3 UI & System Call Integration**: Dark-mode-ready dialpad, contacts, messaging, and settings screens; full Android `TelecomManager` / `ConnectionService` integration (lock-screen incoming calls, Bluetooth/earpiece/speaker routing, and native system Call Log entries); single unified foreground service notification.
+- **In-Call Controls**: Mute, collapsible DTMF keypad (RFC 4733 telephone-event + local tone feedback), audio route switcher, and call Hold / Resume (mid-call `re-INVITE`).
+- **3GPP LTE / VoLTE / VoWiFi Compliance**: `100rel` PRACK (RFC 3262), `UPDATE` (RFC 3311), segmented QoS preconditions (RFC 3312), Session Timers with `422 Min-SE` retry (RFC 4028), `reg` event package parsing (RFC 3680), multi-IP ePDG failover (TS 24.302), and IPv4/IPv6 userspace ESP fragment reassembly.
+- **HD Voice & Audio Pipeline**: Wideband `>=16 kHz` VoIP audio HAL (native 16 kHz AMR-WB), hardware AEC/NS/AGC, 15-tap half-band FIR resampling, adaptive RTP jitter buffer with sequence reordering, smooth PLC, and AMR-WB DTX silence fill, plus RFC 3550 RTCP SR+SDES.
+- **Hardened MOBIKE & Network Mobility**: Debounced path tracking and state snapshots designed for unstable Wi-Fi ↔ cellular handovers, packet loss, and Android 14+ scheduling restrictions; selectable lwIP userspace or Android VPN backend with IPv4 / IPv6 support.
+- **SMS over IMS**: 3GPP TS 24.341 `MESSAGE` (`application/vnd.3gpp.sms`) with SIM `EF_PSISMSC` (`0x6FE5`) lookup and custom SMSC / gateway overrides (MO SMS over IP availability depends on carrier IMS provisioning).
+- **Phone Info Shortcut**: Direct shortcut in **Settings** to Android's hidden Radio Info (`*#*#4636#*#*`) screen for toggling Mobile Radio Power and preferred RAT.
 
 Availability depends on the SIM and core network. Emergency calling is not supported.
 
@@ -63,7 +65,7 @@ Outputs:
 
 1. Install and start [Shizuku](https://shizuku.rikka.app/), then open VoAny and grant Shizuku permission.
 2. In **Settings**, tap **Refresh SIMs**, select the SIM to use, and grant microphone and notification permissions.
-3. Ensure the selected SIM is not registered on a cellular network. You can use **Phone Info** in [NetMonster](https://play.google.com/store/apps/details?id=cz.mroczis.netmonster): select the correct SIM and set its network mode to **GSM Only** or **WCDMA Only**, or turn off **Mobile Radio Power**. Available options vary by device.
+3. Ensure the selected SIM is not registered on a cellular network. You can open Android's **Phone Info** (`*#*#4636#*#*`) directly from **Settings** (or via [NetMonster](https://play.google.com/store/apps/details?id=cz.mroczis.netmonster)): select the correct SIM and set its network mode to **GSM Only** or **WCDMA Only**, or turn off **Mobile Radio Power**. Available options vary by device.
 4. GSM / WCDMA Only may still allow cellular registration. Confirm that VoAny shows **Network: Unregistered** and that the SIM remains accessible. Keep an internet connection available, such as Wi-Fi.
 5. Tap **Start service**. The Android VPN backend requires VPN consent; the lwIP backend does not.
 6. Wait for ePDG Connected, SIP Registered, and the green status indicator. Use **DialPad** to make calls, answer incoming calls, or use **Messages** for SMS.

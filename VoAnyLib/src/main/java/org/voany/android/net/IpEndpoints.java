@@ -25,7 +25,18 @@ public final class IpEndpoints {
         return outer(addresses,preferIpv6,true);
     }
     public static InetAddress outer(InetAddress[] addresses,boolean preferIpv6,boolean ipv6Available)throws UnknownHostException {
+        return outer(addresses,preferIpv6,ipv6Available,java.util.Collections.emptySet());
+    }
+    /** 3GPP TS 24.302 Section 7.2.2: prefer ePDG IPs that have not recently rejected/failed before falling back. */
+    public static InetAddress outer(InetAddress[] addresses,boolean preferIpv6,boolean ipv6Available,
+                                    java.util.Set<String> avoid)throws UnknownHostException {
         int preferred=preferIpv6 ? 16 : 4;
+        if(avoid!=null && !avoid.isEmpty()){
+            for(InetAddress address:addresses)
+                if(address.getAddress().length==preferred && (preferred!=16 || ipv6Available) && !avoid.contains(address.getHostAddress()))return address;
+            for(InetAddress address:addresses)
+                if((address.getAddress().length!=16 || ipv6Available) && !avoid.contains(address.getHostAddress()))return address;
+        }
         for(InetAddress address:addresses)if(address.getAddress().length==preferred && (preferred!=16 || ipv6Available))return address;
         for(InetAddress address:addresses)if(address.getAddress().length!=16 || ipv6Available)return address;
         throw new UnknownHostException("No ePDG address usable on the selected network");

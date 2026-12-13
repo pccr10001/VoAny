@@ -16,17 +16,19 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <errno.h>
+#include <pthread.h>
 
 #include "android_net.h"
 
 #include "../android_jni.h"
 #include "../charonservice.h"
+#include "../backend/voany_sim.h"
 #include <daemon.h>
 #include <processing/jobs/callback_job.h>
 #include <threading/mutex.h>
 
 /** delay before firing roam events (ms) */
-#define ROAM_DELAY 100
+#define ROAM_DELAY 80
 #define ROAM_DELAY_RECHECK 1000
 
 typedef struct private_android_net_t private_android_net_t;
@@ -44,12 +46,15 @@ struct private_android_net_t {
 	network_manager_t *network_manager;
 
 	/**
-	 * Earliest time of the next roam event
+	 * Monotonic path generations tracked across rapid flaps
 	 */
-	timeval_t next_roam;
+	uint64_t latest_gen;
+	uint64_t executed_gen;
+	bool roam_scheduled;
+	bool recheck_scheduled;
 
 	/**
-	 * Mutex to check and update roam event time, and other private members
+	 * Mutex to protect state and virtual IPs
 	 */
 	mutex_t *mutex;
 
@@ -64,14 +69,85 @@ struct private_android_net_t {
 	bool connected;
 };
 
+static pthread_mutex_t active_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static private_android_net_t *active_net = NULL;
+
+static job_requeue_t roam_event(private_android_net_t *this);
+
+static void schedule_roam_locked(private_android_net_t *this, uint32_t delay_ms)
+{
+	job_t *job;
+	this->roam_scheduled = TRUE;
+	job = (job_t*)callback_job_create((callback_job_cb_t)roam_event, this,
+									   NULL, NULL);
+	lib->scheduler->schedule_job_ms(lib->scheduler, job, delay_ms);
+}
+
 /**
  * callback function that raises the delayed roam event
  */
-static job_requeue_t roam_event()
+static job_requeue_t roam_event(private_android_net_t *this)
 {
-	/* this will fail if no connection is up */
-	charonservice->bypass_socket(charonservice, -1, FALSE);
-	charon->kernel->roam(charon->kernel, TRUE);
+	uint64_t gen;
+	bool connected;
+
+	pthread_mutex_lock(&active_net_lock);
+	if (this != active_net || !charonservice)
+	{
+		pthread_mutex_unlock(&active_net_lock);
+		return JOB_REQUEUE_NONE;
+	}
+	this->mutex->lock(this->mutex);
+	gen = this->latest_gen;
+	connected = this->connected;
+	this->executed_gen = gen;
+	this->roam_scheduled = FALSE;
+	this->recheck_scheduled = FALSE;
+	this->mutex->unlock(this->mutex);
+	voany_mobility_set_generation(gen);
+	pthread_mutex_unlock(&active_net_lock);
+
+	if (connected && charonservice)
+	{
+		charonservice->bypass_socket(charonservice, -1, FALSE);
+	}
+	/* Pass address=FALSE: android_net has no ADDR_TYPE_REGULAR addresses, so when
+	 * local IP stays unchanged strongSwan runs check_current_path MOBIKE DPD with
+	 * NAT-D detection instead of a bare NO_ADDITIONAL_ADDRESSES update. */
+	charon->kernel->roam(charon->kernel, FALSE);
+
+	/* If another path transition arrived while roam() ran, schedule immediately */
+	pthread_mutex_lock(&active_net_lock);
+	if (this == active_net)
+	{
+		this->mutex->lock(this->mutex);
+		if (this->latest_gen > gen && !this->roam_scheduled)
+		{
+			schedule_roam_locked(this, ROAM_DELAY);
+		}
+		this->mutex->unlock(this->mutex);
+	}
+	pthread_mutex_unlock(&active_net_lock);
+	return JOB_REQUEUE_NONE;
+}
+
+static job_requeue_t recheck_event(private_android_net_t *this)
+{
+	bool should_run = FALSE;
+
+	pthread_mutex_lock(&active_net_lock);
+	if (this == active_net)
+	{
+		this->mutex->lock(this->mutex);
+		this->recheck_scheduled = FALSE;
+		should_run = this->connected && !this->roam_scheduled;
+		this->mutex->unlock(this->mutex);
+	}
+	pthread_mutex_unlock(&active_net_lock);
+	if (should_run)
+	{
+		return roam_event(this);
+	}
 	return JOB_REQUEUE_NONE;
 }
 
@@ -79,26 +155,23 @@ static job_requeue_t roam_event()
  * Listen for connectivity change events and queue a roam event
  */
 static void connectivity_cb(private_android_net_t *this,
-							bool disconnected)
+							bool disconnected, uint64_t generation)
 {
-	timeval_t now;
-	job_t *job;
-
-	time_monotonic(&now);
 	this->mutex->lock(this->mutex);
 	this->connected = !disconnected;
-	if (!timercmp(&now, &this->next_roam, >))
+	if (generation > this->latest_gen)
 	{
-		this->mutex->unlock(this->mutex);
-		return;
+		this->latest_gen = generation;
 	}
-	timeval_add_ms(&now, ROAM_DELAY);
-	this->next_roam = now;
+	else
+	{
+		this->latest_gen++;
+	}
+	if (!this->roam_scheduled)
+	{
+		schedule_roam_locked(this, ROAM_DELAY);
+	}
 	this->mutex->unlock(this->mutex);
-
-	job = (job_t*)callback_job_create((callback_job_cb_t)roam_event, NULL,
-									   NULL, NULL);
-	lib->scheduler->schedule_job_ms(lib->scheduler, job, ROAM_DELAY);
 }
 
 METHOD(kernel_net_t, get_source_addr, host_t*,
@@ -110,10 +183,18 @@ METHOD(kernel_net_t, get_source_addr, host_t*,
 		struct sockaddr_in6 sin6;
 	} addr = {};
 	socklen_t addrlen = *dst->get_sockaddr_len(dst);
-	timeval_t now;
 	job_t *job;
 	host_t *host = NULL;
 	int skt;
+	bool connected;
+
+	this->mutex->lock(this->mutex);
+	connected = this->connected;
+	this->mutex->unlock(this->mutex);
+	if (!connected)
+	{
+		return NULL;
+	}
 
 	skt = socket(dst->get_family(dst), SOCK_DGRAM, IPPROTO_UDP);
 	if (skt < 0)
@@ -122,28 +203,31 @@ METHOD(kernel_net_t, get_source_addr, host_t*,
 			 strerror(errno));
 		return NULL;
 	}
-	charonservice->bypass_socket(charonservice, skt, FALSE);
+	if (!charonservice || !charonservice->bypass_socket(charonservice, skt, FALSE))
+	{
+		/* Never fall back to an unbound socket that could probe a dying or wrong path */
+		close(skt);
+		return NULL;
+	}
 
 	if (connect(skt, dst->get_sockaddr(dst), addrlen) < 0)
 	{
 		/* don't report an error if we are not connected (ENETUNREACH) */
-		if (errno != ENETUNREACH)
+		if (errno != ENETUNREACH && errno != EHOSTUNREACH)
 		{
 			DBG1(DBG_KNL, "failed to connect socket: %s", strerror(errno));
 		}
 		else
 		{
-			time_monotonic(&now);
 			this->mutex->lock(this->mutex);
-			if (this->connected && timercmp(&now, &this->next_roam, >))
+			if (this->connected && !this->roam_scheduled && !this->recheck_scheduled)
 			{	/* we were not able to find a source address but reportedly are
 				 * connected, trigger a recheck in case an IP address appears
-				 * delayed but the callback is not triggered again */
-				timeval_add_ms(&now, ROAM_DELAY_RECHECK);
-				this->next_roam = now;
+				 * delayed without another callback */
+				this->recheck_scheduled = TRUE;
 				this->mutex->unlock(this->mutex);
-				job = (job_t*)callback_job_create((callback_job_cb_t)roam_event,
-												  NULL, NULL, NULL);
+				job = (job_t*)callback_job_create((callback_job_cb_t)recheck_event,
+												  this, NULL, NULL);
 				lib->scheduler->schedule_job_ms(lib->scheduler, job,
 												ROAM_DELAY_RECHECK);
 			}
@@ -247,6 +331,12 @@ METHOD(kernel_net_t, del_route, status_t,
 METHOD(kernel_net_t, destroy, void,
 	private_android_net_t *this)
 {
+	pthread_mutex_lock(&active_net_lock);
+	if (active_net == this)
+	{
+		active_net = NULL;
+	}
+	pthread_mutex_unlock(&active_net_lock);
 	this->network_manager->remove_connectivity_cb(this->network_manager,
 												 (void*)connectivity_cb);
 	this->mutex->destroy(this->mutex);
@@ -274,7 +364,10 @@ kernel_net_t *kernel_android_net_create()
 		.vips = linked_list_create(),
 		.network_manager = charonservice->get_network_manager(charonservice),
 	);
-	timerclear(&this->next_roam);
+
+	pthread_mutex_lock(&active_net_lock);
+	active_net = this;
+	pthread_mutex_unlock(&active_net_lock);
 
 	this->mutex->lock(this->mutex);
 	this->network_manager->add_connectivity_cb(
