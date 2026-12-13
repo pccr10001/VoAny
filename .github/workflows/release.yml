@@ -46,6 +46,18 @@ jobs:
           chmod +x gradlew VoAnyLib/native/build-openssl.sh
           python3 VoAnyLib/prepare-upstreams.py
 
+      - name: Generate strongSwan build sources (Android.common.mk, parsers, OIDs)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y automake autoconf libtool pkgconf bison flex gperf
+          pushd VoAnyLib/.upstream/strongswan
+          ./autogen.sh
+          ./configure --disable-defaults --disable-dependency-tracking --enable-silent-rules
+          make -j"$(nproc)" distdir
+          rm -rf strongswan-*
+          popd
+          test -f VoAnyLib/.upstream/strongswan/Android.common.mk
+
       - name: Cache prebuilt OpenSSL (${{ env.OPENSSL_VERSION }})
         id: cache-openssl
         uses: actions/cache@v4
