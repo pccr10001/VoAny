@@ -71,17 +71,21 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode optional release keystore
+      - name: Decode release keystore
         env:
           VOANY_KEYSTORE_BASE64: ${{ secrets.VOANY_KEYSTORE_BASE64 }}
+          VOANY_KEYSTORE_PASSWORD: ${{ secrets.VOANY_KEYSTORE_PASSWORD }}
+          VOANY_KEY_ALIAS: ${{ secrets.VOANY_KEY_ALIAS }}
+          VOANY_KEY_PASSWORD: ${{ secrets.VOANY_KEY_PASSWORD }}
         run: |
-          if [ -n "${VOANY_KEYSTORE_BASE64}" ]; then
-            echo "${VOANY_KEYSTORE_BASE64}" | base64 --decode > /tmp/voany-release.jks
-            echo "VOANY_KEYSTORE_PATH=/tmp/voany-release.jks" >> "$GITHUB_ENV"
-            echo "Using release signing keystore from repository secrets."
-          else
-            echo "VOANY_KEYSTORE_BASE64 secret not set; falling back to debug signing so APKs remain installable."
-          fi
+          for var in VOANY_KEYSTORE_BASE64 VOANY_KEYSTORE_PASSWORD VOANY_KEY_ALIAS VOANY_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required release signing secret: ${var}"
+              exit 1
+            fi
+          done
+          printf '%s' "${VOANY_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > /tmp/voany-release.jks
+          echo "VOANY_KEYSTORE_PATH=/tmp/voany-release.jks" >> "$GITHUB_ENV"
 
       - name: Run unit tests
         run: ./gradlew :VoAnyLib:testDebugUnitTest -PvoanyPython=python3 -PvoanyAbis="${GRADLE_ABIS}"
@@ -117,6 +121,12 @@ jobs:
             unzip -l "${OUT_DIR}/VoAny-${TAG}-x86_64.apk" | grep -q "lib/x86_64/${lib}"
             unzip -l "${OUT_DIR}/VoAny-${TAG}-universal.apk" | grep -q "lib/arm64-v8a/${lib}"
             unzip -l "${OUT_DIR}/VoAny-${TAG}-universal.apk" | grep -q "lib/x86_64/${lib}"
+          done
+
+          # Verify APK signatures (v1/v2/v3) with apksigner
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
+          for apk in "${OUT_DIR}"/VoAny-*.apk; do
+            "${APKSIGNER}" verify --print-certs "${apk}"
           done
 
           (cd "${OUT_DIR}" && sha256sum VoAny-*.apk > SHA256SUMS.txt)

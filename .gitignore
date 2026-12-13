@@ -3,6 +3,8 @@
 **/.cxx/
 local.properties
 *.apk
+*.jks
+*.keystore
 VoAnyLib/.upstream/
 VoAnyLib/dev-artifacts/
 VoAnyLib/src/main/jni/openssl/
