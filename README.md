@@ -76,4 +76,6 @@ Outputs:
 
 VoAny connects only when the selected SIM is confirmed to be unregistered on WWAN. If it registers on a HOME or ROAMING network, the service stops immediately. After returning to an unregistered state, tap **Start service** again. Red indicates unavailable, yellow indicates connecting, and green indicates ready for calls.
 
-**Advanced settings** is hidden by default and provides ePDG overrides, backend selection, IPv6 preferences, and a stop-service control. Stop the service before changing the SIM or backend. After testing, restore the original network mode and Mobile Radio Power setting in Phone Info.
+**Advanced settings** is hidden by default and provides ePDG overrides, backend selection, IPv6 preferences, P-Access-Network-Info country settings, and a stop-service control. Stop the service before changing the SIM or backend. After testing, restore the original network mode and Mobile Radio Power setting in Phone Info.
+
+IMS `REGISTER` and the other SIP requests carry a `P-Access-Network-Info` header. Like a real VoWiFi handset, VoAny reports the Wi-Fi access type and the SIM's home country, for example `P-Access-Network-Info: IEEE-802.11;country=GB` (derived from the selected SIM's MCC). **Advanced settings → P-Access-Network-Info Country** can disable the country parameter or pin an ISO 3166-1 alpha-2 code explicitly; leave the field empty to derive it from the SIM MCC. Changes apply to the next service start.

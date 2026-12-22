@@ -37,6 +37,7 @@ public final class IncomingCall implements Closeable {
     private boolean accepted, connected;
     private String localTo;
     private String verify;
+    private String accessNetworkInfo = Pani.ACCESS_TYPE;
     private String currentSdp, initialSdp, remoteContact;
     private QosPreconditions qos;
     private SipMessage reliable;
@@ -79,6 +80,10 @@ public final class IncomingCall implements Closeable {
     public void receive(SipMessage m, SipTransport c) throws IOException { if (!events.offer(new Event(m, c))) throw new IOException("Incoming call queue overflow"); }
     public void answer() { answer = true; events.offer(WAKEUP); }
     public IncomingCall securityVerify(String value) { verify = value; return this; }
+    public IncomingCall accessNetworkInfo(String value) {
+        accessNetworkInfo = Pani.normalizeHeader(value);
+        return this;
+    }
     public void hangup() { hangup = true; events.offer(WAKEUP); }
     public void setHold(boolean hold) { desiredHold = hold; events.offer(WAKEUP); }
     public void sendDtmf(char digit) { Media m = audio; if (m != null) m.sendDtmf(digit); }
@@ -174,7 +179,7 @@ public final class IncomingCall implements Closeable {
             h.add(new SipMessage.Header("Supported", "100rel, precondition, timer"));
         }
         if (extra != null) h.addAll(extra);
-        h.add(new SipMessage.Header("P-Access-Network-Info", "IEEE-802.11"));
+        h.add(new SipMessage.Header("P-Access-Network-Info", accessNetworkInfo));
         if (body.length > 0) h.add(new SipMessage.Header("Content-Type", "application/sdp"));
         return new SipMessage(method + " " + target + " SIP/2.0", h, body);
     }

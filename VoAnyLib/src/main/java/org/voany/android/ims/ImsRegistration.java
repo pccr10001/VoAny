@@ -43,6 +43,7 @@ public final class ImsRegistration implements Closeable {
     private final AkaProvider aka;
     private final Observer observer;
     private final String instanceId;
+    private final String accessNetworkInfo;
     private final String callId = UUID.randomUUID().toString(), tag = UUID.randomUUID().toString().replace("-", "");
     private int cseq;
     private volatile boolean closed;
@@ -61,6 +62,7 @@ public final class ImsRegistration implements Closeable {
     public Result result() { return registration; }
     public SipTransport transport() { return transport; }
     public String instanceId() { return instanceId; }
+    public String accessNetworkInfo() { return accessNetworkInfo; }
     public String subscriptionCallId() { return subscriptionCallId; }
     public boolean isRegistered() { return registration != null && registration.expires > 0 && !closed; }
     public void invalidateRegistration() { registration = null; }
@@ -77,7 +79,8 @@ public final class ImsRegistration implements Closeable {
         OutgoingCall.target(number, identity.domain);
         RtpAudio audio = new RtpAudio(context, transport.local().getAddress());
         return new OutgoingCall(transport, identity.domain, publicIdentity, number, registration.serviceRoutes, audio, observer)
-                .contactIdentity(identity.impi.substring(0, identity.impi.indexOf('@')), instanceId);
+                .contactIdentity(identity.impi.substring(0, identity.impi.indexOf('@')), instanceId)
+                .accessNetworkInfo(accessNetworkInfo);
     }
 
     public String primaryPublicUri(Result reg) {
@@ -103,7 +106,8 @@ public final class ImsRegistration implements Closeable {
         String contact = "<sip:" + identity.impi.substring(0, identity.impi.indexOf('@')) + "@" + host + ":" + local.getPort()
                 + ">;+sip.instance=\"<urn:uuid:" + instanceId + ">\";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";audio";
         return new IncomingCall(invite, channel, contact, () -> new RtpAudio(context, transport.local().getAddress()), observer)
-                .securityVerify(((SipSecurityTransport) transport).securityVerify());
+                .securityVerify(((SipSecurityTransport) transport).securityVerify())
+                .accessNetworkInfo(accessNetworkInfo);
     }
 
     public ImsRegistration(Identity identity, SipTransport transport, AkaProvider aka, Observer observer) {
@@ -111,8 +115,14 @@ public final class ImsRegistration implements Closeable {
     }
 
     public ImsRegistration(Identity identity, SipTransport transport, AkaProvider aka, Observer observer, String instanceId) {
+        this(identity, transport, aka, observer, instanceId, Pani.ACCESS_TYPE);
+    }
+
+    public ImsRegistration(Identity identity, SipTransport transport, AkaProvider aka, Observer observer,
+                           String instanceId, String accessNetworkInfo) {
         UUID.fromString(instanceId);
         this.instanceId = instanceId;
+        this.accessNetworkInfo = Pani.normalizeHeader(accessNetworkInfo);
         this.identity = identity;
         this.transport = transport;
         this.aka = aka;
@@ -280,7 +290,7 @@ public final class ImsRegistration implements Closeable {
             add(h, "Require", "sec-agree");
             add(h, "Proxy-Require", "sec-agree");
             add(h, "Security-Verify", ((SipSecurityTransport) transport).securityVerify());
-            add(h, "P-Access-Network-Info", "IEEE-802.11");
+            add(h, "P-Access-Network-Info", accessNetworkInfo);
             SipMessage response = SipTransaction.exchange(udp, new SipMessage("SUBSCRIBE " + subscriptionUri + " SIP/2.0", h, new byte[0]));
             observer.event("reg SUBSCRIBE: SIP " + response.status());
             if (response.status() == 423 && response.first("Min-Expires") != null && attempt == 0) {
@@ -327,7 +337,7 @@ public final class ImsRegistration implements Closeable {
             add(headers, "Supported", "path, sec-agree");
             if (secured.securityVerify() != null) add(headers, "Security-Verify", secured.securityVerify());
         } else add(headers, "Supported", "path");
-        add(headers, "P-Access-Network-Info", "IEEE-802.11");
+        add(headers, "P-Access-Network-Info", accessNetworkInfo);
         add(headers, "User-Agent", "VoAny/0.1");
         if (authorization == null) authorization = "Digest username=" + SipDigest.quote(identity.impi)
                 + ", realm=" + SipDigest.quote(identity.domain) + ", nonce=\"\", uri="

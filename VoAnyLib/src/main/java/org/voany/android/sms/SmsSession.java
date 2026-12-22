@@ -169,7 +169,7 @@ public final class SmsSession implements Closeable {
         add(h,"Max-Forwards","70");add(h,"From","<"+identity+">;tag="+UUID.randomUUID().toString().replace("-",""));add(h,"To","<"+target+">");
         add(h,"Call-ID",UUID.randomUUID().toString());add(h,"CSeq","1 MESSAGE");
         for(String route:registration.result().serviceRoutes)add(h,"Route",route);
-        add(h,"P-Preferred-Identity","<"+identity+">");add(h,"P-Access-Network-Info","IEEE-802.11");
+        add(h,"P-Preferred-Identity","<"+identity+">");add(h,"P-Access-Network-Info",registration.accessNetworkInfo());
         add(h,"Content-Type","application/vnd.3gpp.sms");
         SipTransport secSource=transport instanceof SipSecurityTransport ? transport : registration.transport();
         if(secSource instanceof SipSecurityTransport){String verify=((SipSecurityTransport)secSource).securityVerify();if(verify!=null){add(h,"Security-Verify",verify);add(h,"Supported","sec-agree");add(h,"Require","sec-agree");add(h,"Proxy-Require","sec-agree");}}

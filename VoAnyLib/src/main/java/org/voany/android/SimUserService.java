@@ -115,6 +115,7 @@ public class SimUserService extends ISimBridge.Stub {
         b.putAll(registration);
         String operator = tm.getSimOperator();
         if (operator != null && operator.matches("[0-9]{5,6}")) {
+            b.putString("mcc", operator.substring(0, 3));
             String realm = "epc.mnc" + String.format(java.util.Locale.ROOT, "%03d",
                     Integer.parseInt(operator.substring(3))) + ".mcc" + operator.substring(0, 3)
                     + ".3gppnetwork.org";
