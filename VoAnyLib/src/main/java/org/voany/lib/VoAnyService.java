@@ -535,7 +535,9 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             }
             connecting = true;
             long token = generation;
-            String via = activePath == null ? "Internet" : activePath.label;
+            boolean socks = VoAny.preferences().getBoolean("socks5", false);
+            String via = socks ? "SOCKS5 DNS " + socks5DnsServer()
+                    : activePath == null ? "Internet" : activePath.label;
             publish(VoAnyState.Phase.CONNECTING_EPDG, "Resolving ePDG via " + via + "...");
             io.execute(() -> connect(network, token));
         }
@@ -550,14 +552,28 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             long nowMs = SystemClock.elapsedRealtime();
             failedGateways.entrySet().removeIf(e -> nowMs >= e.getValue());
             boolean preferIpv6 = VoAny.preferences().getBoolean("preferIpv6", false);
-            boolean hasIpv6 = NetworkPaths.hasIpv6(getSystemService(ConnectivityManager.class), network);
-            java.net.InetAddress[] resolved = network.getAllByName(host);
-            java.net.InetAddress gatewayAddress = IpEndpoints.outer(resolved, preferIpv6, hasIpv6, failedGateways.keySet());
+            boolean socks = VoAny.preferences().getBoolean("socks5", false);
+            boolean hasIpv6 = !socks && NetworkPaths.hasIpv6(getSystemService(ConnectivityManager.class), network);
+            boolean ipv6Available = socks || hasIpv6;
+            java.net.InetAddress[] resolved;
+            String socksDns = socks5DnsServer();
+            if (socks) {
+                MobilityLog.add("EPDG", "Resolving " + host + " via SOCKS5 DNS " + socksDns);
+                resolved = socksDnsResolver(network).resolve(host);
+                if (resolved.length == 0) throw new java.net.UnknownHostException("No ePDG address for " + host);
+            } else {
+                resolved = network.getAllByName(host);
+            }
+            java.net.InetAddress gatewayAddress = IpEndpoints.outer(resolved, preferIpv6,
+                    ipv6Available, failedGateways.keySet());
             String gateway = gatewayAddress.getHostAddress();
+            if (socks) MobilityLog.add("EPDG", "Resolved " + host + " via SOCKS5 DNS "
+                    + socksDns + " -> " + gateway);
             boolean hasAlt = false;
             for (java.net.InetAddress addr : resolved) {
                 String ip = addr.getHostAddress();
-                if (!ip.equals(gateway) && !failedGateways.containsKey(ip) && (addr.getAddress().length != 16 || hasIpv6)) {
+                if (!ip.equals(gateway) && !failedGateways.containsKey(ip)
+                        && (addr.getAddress().length != 16 || ipv6Available)) {
                     hasAlt = true;
                     break;
                 }
@@ -571,7 +587,6 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             if (Lwip.selected) Lwip.init();
             Lwip.underlying = network;
             stopSocksRelay();
-            boolean socks = VoAny.preferences().getBoolean("socks5", false);
             Socks5TunnelRelay relay = null;
             if (socks) {
                 relay = startSocksRelay(network, gatewayAddress);
@@ -672,6 +687,35 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             return "SOCKS5 username/password must be at most 255 bytes";
         }
         return null;
+    }
+
+    private String socks5DnsServer() {
+        String dns = VoAny.preferences().getString("socks5Dns", "1.1.1.1").trim();
+        return dns.isEmpty() ? "1.1.1.1" : dns;
+    }
+
+    private Socks5DnsResolver socksDnsResolver(Network network) throws Exception {
+        android.content.SharedPreferences prefs = VoAny.preferences();
+        String proxyHost = prefs.getString("socks5Host", "").trim();
+        if (proxyHost.startsWith("[") && proxyHost.endsWith("]")) {
+            proxyHost = proxyHost.substring(1, proxyHost.length() - 1);
+        }
+        if (proxyHost.isEmpty()) throw new java.io.IOException("SOCKS5 proxy host is not configured");
+        final java.net.InetAddress[] proxyAddresses = network.getAllByName(proxyHost);
+        if (proxyAddresses == null || proxyAddresses.length == 0) {
+            throw new java.io.IOException("SOCKS5 proxy host resolved to no addresses");
+        }
+        Socks5Client.Binder binder = new Socks5Client.Binder() {
+            @Override public void bind(java.net.Socket socket) throws java.io.IOException {
+                network.bindSocket(socket);
+            }
+            @Override public void bind(java.net.DatagramSocket socket) throws java.io.IOException {
+                network.bindSocket(socket);
+            }
+        };
+        return new Socks5DnsResolver(proxyAddresses, prefs.getInt("socks5Port", 1080),
+                prefs.getString("socks5User", ""), prefs.getString("socks5Password", ""),
+                socks5DnsServer(), binder, 5000);
     }
 
     private Socks5TunnelRelay startSocksRelay(Network network, java.net.InetAddress gateway) throws Exception {

@@ -116,8 +116,11 @@ START_STICKY is not a promise of uninterrupted service.
 ## SOCKS5 upstream proxy
 
 The optional upstream SOCKS5 proxy is configured in Advanced settings and requires
-the lwIP backend. `VoAnyService` still resolves the real ePDG address and applies
-the existing ePDG IP failover, then starts `Socks5TunnelRelay`. The relay binds
+the lwIP backend. In this mode `VoAnyService` resolves the ePDG host name with
+`Socks5DnsResolver`: it sends A/AAAA DNS-over-TCP queries through a SOCKS5 CONNECT
+to the configured DNS server (default `1.1.1.1`), instead of using the local
+Wi-Fi/cellular resolver. The real ePDG address still goes through the existing
+ePDG IP failover, then `Socks5TunnelRelay` is started. The relay binds
 an ephemeral high port on `127.0.0.2` and opens a SOCKS5 UDP association to the
 proxy (optionally with RFC 1929 username/password authentication). The saved
 strongSwan profile points at that loopback gateway and the relay's actual port
@@ -129,9 +132,10 @@ responses back to strongSwan from the loopback gateway. IKE sockets are kept off
 the Android network in this mode, MOBIKE is not negotiated, and path changes
 rebuild the tunnel.
 
-The proxy must support UDP ASSOCIATE because IKE/ESP are UDP. `Socks5Client` also
-implements TCP CONNECT with IPv4/IPv6/domain targets, but the ePDG tunnel does not
-use that path.
+The proxy must support UDP ASSOCIATE because IKE/ESP are UDP. TCP CONNECT (with
+IPv4/IPv6/domain targets) is used for the DNS-over-TCP queries to the configured
+DNS server. The proxy host name itself is still resolved by the system resolver
+unless it is configured as an IP address.
 
 ## Preserved backup
 
