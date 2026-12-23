@@ -20,6 +20,7 @@ import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import org.voany.android.SimBridge;
 import org.voany.lib.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -68,6 +69,8 @@ final class SettingsTab {
     private final LinearLayout advancedBody;
     private final EditText gatewayInput, smscInput, smsGatewayInput, paniCountryInput;
     private final MaterialSwitch lwipSwitch, ipv6Switch, paniCountrySwitch;
+    private final MaterialSwitch socks5Switch;
+    private final EditText socks5HostInput, socks5PortInput, socks5DnsInput, socks5UserInput, socks5PasswordInput;
     private boolean updatingSwitches;
     private VoAnyState lastState = VoAny.state();
 
@@ -302,6 +305,13 @@ final class SettingsTab {
         lwipSwitch.setChecked(VoAny.preferences().getBoolean("lwip", true));
         lwipSwitch.setOnCheckedChangeListener((v, checked) -> {
             if (!updatingSwitches && !VoAny.running) {
+                if (!checked && VoAny.preferences().getBoolean("socks5", false)) {
+                    updatingSwitches = true;
+                    v.setChecked(true);
+                    updatingSwitches = false;
+                    host.onToast("Disable the SOCKS5 upstream before switching away from lwIP");
+                    return;
+                }
                 VoAny.preferences().edit().putBoolean("lwip", checked).apply();
                 VoAny.publishIdleSnapshot();
             }
@@ -320,6 +330,48 @@ final class SettingsTab {
             }
         });
         advancedBody.addView(ipv6Switch, new LinearLayout.LayoutParams(-1, -2));
+
+        advancedBody.addView(label("SOCKS5 upstream for ePDG / IKE"));
+        socks5Switch = new MaterialSwitch(ctx);
+        socks5Switch.setText("Route ePDG tunnel via SOCKS5 UDP relay");
+        socks5Switch.setTextColor(UiKit.color(ctx, R.color.voany_ink));
+        socks5Switch.setChecked(VoAny.preferences().getBoolean("socks5", false));
+        socks5Switch.setOnCheckedChangeListener((v, checked) -> {
+            if (updatingSwitches || VoAny.running) return;
+            try {
+                if (checked) persistSocksFields(true);
+                VoAny.preferences().edit().putBoolean("socks5", checked).apply();
+                VoAny.publishIdleSnapshot();
+            } catch (Exception e) {
+                updatingSwitches = true;
+                v.setChecked(!checked);
+                updatingSwitches = false;
+                host.onToast(e.getMessage());
+            }
+        });
+        advancedBody.addView(socks5Switch, new LinearLayout.LayoutParams(-1, -2));
+
+        socks5HostInput = styledInput("Proxy host or IP (e.g. 192.168.1.10)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        advancedBody.addView(socks5HostInput, new LinearLayout.LayoutParams(-1, -2));
+        socks5PortInput = styledInput("SOCKS5 port (default 1080)", InputType.TYPE_CLASS_NUMBER);
+        advancedBody.addView(socks5PortInput, new LinearLayout.LayoutParams(-1, -2));
+        socks5DnsInput = styledInput("DNS server (default 1.1.1.1)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        advancedBody.addView(socks5DnsInput, new LinearLayout.LayoutParams(-1, -2));
+        socks5UserInput = styledInput("Username (optional, RFC 1929)", InputType.TYPE_CLASS_TEXT);
+        advancedBody.addView(socks5UserInput, new LinearLayout.LayoutParams(-1, -2));
+        socks5PasswordInput = styledInput("Password (optional)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        advancedBody.addView(socks5PasswordInput, new LinearLayout.LayoutParams(-1, -2));
+        advancedBody.addView(outlinedButton("Save SOCKS5 Settings", this::saveSocksSettings), btnLp());
+        TextView socks5Note = UiKit.text(ctx,
+                "Requires the lwIP backend. The ePDG host is resolved through the proxy using this DNS server "
+                        + "(DNS over TCP/53), not the local Wi-Fi DNS. IKE/ESP need a proxy that supports "
+                        + "SOCKS5 UDP ASSOCIATE.",
+                11, R.color.voany_muted, false);
+        socks5Note.setPadding(dp(2), dp(6), dp(2), 0);
+        advancedBody.addView(socks5Note, new LinearLayout.LayoutParams(-1, -2));
 
         advancedBody.addView(label("P-Access-Network-Info Country"));
         paniCountrySwitch = new MaterialSwitch(ctx);
@@ -455,8 +507,71 @@ final class SettingsTab {
         gatewayInput.setText(VoAny.preferences().getString("gateway." + sub, ""));
         smscInput.setText(VoAny.preferences().getString("smsc." + sub, ""));
         smsGatewayInput.setText(VoAny.preferences().getString("smsGateway." + sub, ""));
+        socks5HostInput.setText(VoAny.preferences().getString("socks5Host", ""));
+        socks5PortInput.setText(String.valueOf(VoAny.preferences().getInt("socks5Port", 1080)));
+        socks5DnsInput.setText(VoAny.preferences().getString("socks5Dns", "1.1.1.1"));
+        socks5UserInput.setText(VoAny.preferences().getString("socks5User", ""));
+        socks5PasswordInput.setText(VoAny.preferences().getString("socks5Password", ""));
+        boolean previous = updatingSwitches;
+        updatingSwitches = true;
+        socks5Switch.setChecked(VoAny.preferences().getBoolean("socks5", false));
+        updatingSwitches = previous;
         paniCountrySwitch.setChecked(VoAny.preferences().getBoolean("paniCountryEnable", true));
         paniCountryInput.setText(VoAny.preferences().getString("paniCountry", ""));
+    }
+
+    private void persistSocksFields(boolean requireHost) {
+        String host = socks5HostInput.getText().toString().trim();
+        String portText = socks5PortInput.getText().toString().trim();
+        int port = 1080;
+        if (!portText.isEmpty()) {
+            try {
+                port = Integer.parseInt(portText);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Enter a valid SOCKS5 port");
+            }
+            if (port < 1 || port > 65535) throw new IllegalArgumentException("SOCKS5 port must be 1-65535");
+        }
+        if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
+        if (host.isEmpty()) {
+            if (requireHost) throw new IllegalStateException("Enter a SOCKS5 proxy host");
+        } else if (!host.matches("[A-Za-z0-9._:\\[\\]-]+")) {
+            throw new IllegalArgumentException("Enter a valid SOCKS5 hostname or IP address");
+        }
+        if (requireHost && !VoAny.preferences().getBoolean("lwip", true)) {
+            throw new IllegalStateException("Enable the lwIP userspace stack for the SOCKS5 upstream");
+        }
+        String dns = socks5DnsInput.getText().toString().trim();
+        if (dns.isEmpty()) dns = "1.1.1.1";
+        if (dns.startsWith("[") && dns.endsWith("]")) dns = dns.substring(1, dns.length() - 1);
+        if (dns.length() > 253 || !dns.matches("[A-Za-z0-9._:\\[\\]-]+")) {
+            throw new IllegalArgumentException("Enter a valid SOCKS5 DNS server address");
+        }
+        String user = socks5UserInput.getText().toString();
+        String pass = socks5PasswordInput.getText().toString();
+        if (user.getBytes(StandardCharsets.UTF_8).length > 255
+                || pass.getBytes(StandardCharsets.UTF_8).length > 255) {
+            throw new IllegalArgumentException("SOCKS5 username/password must be at most 255 bytes");
+        }
+        if (user.isEmpty() && !pass.isEmpty()) {
+            throw new IllegalStateException("Enter a SOCKS5 username when a password is set");
+        }
+        VoAny.preferences().edit()
+                .putString("socks5Host", host)
+                .putInt("socks5Port", port)
+                .putString("socks5Dns", dns)
+                .putString("socks5User", user)
+                .putString("socks5Password", pass)
+                .apply();
+    }
+
+    private void saveSocksSettings() {
+        if (VoAny.running) throw new IllegalStateException("Stop service before changing SOCKS5 settings");
+        boolean enabled = socks5Switch.isChecked();
+        persistSocksFields(enabled);
+        VoAny.preferences().edit().putBoolean("socks5", enabled).apply();
+        VoAny.publishIdleSnapshot();
+        host.onToast("SOCKS5 upstream settings saved");
     }
 
     private void savePaniSettings() {
@@ -659,6 +774,13 @@ final class SettingsTab {
         paniCountryInput.setEnabled(!state.running);
         lwipSwitch.setChecked(VoAny.preferences().getBoolean("lwip", true));
         ipv6Switch.setChecked(VoAny.preferences().getBoolean("preferIpv6", false));
+        socks5Switch.setEnabled(!state.running);
+        socks5Switch.setChecked(VoAny.preferences().getBoolean("socks5", false));
+        socks5HostInput.setEnabled(!state.running);
+        socks5PortInput.setEnabled(!state.running);
+        socks5DnsInput.setEnabled(!state.running);
+        socks5UserInput.setEnabled(!state.running);
+        socks5PasswordInput.setEnabled(!state.running);
         paniCountrySwitch.setChecked(VoAny.preferences().getBoolean("paniCountryEnable", true));
         updatingSwitches = false;
     }
