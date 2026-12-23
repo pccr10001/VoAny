@@ -101,6 +101,9 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
     }
 
     public boolean protectTransport(int fd) {
+        // In SOCKS5 upstream mode IKE/ESP sockets only talk to the local relay on loopback,
+        // so they must not be bound to the underlying Android network.
+        if (org.voany.android.net.Socks5TunnelRelay.isActive()) return true;
         android.net.Network network = org.voany.android.net.Lwip.underlying;
         if (!org.voany.android.net.Lwip.selected) {
             if (!protect(fd)) return false;
@@ -340,6 +343,7 @@ public class CharonVpnService extends VpnService implements Runnable, VpnStateSe
 
 							SettingsWriter writer = new SettingsWriter();
 							writer.setValue("global.lwip",org.voany.android.net.Lwip.selected);
+							writer.setValue("global.socks5",org.voany.android.net.Socks5TunnelRelay.isActive());
                             writer.setValue("global.language", Locale.getDefault().getLanguage());
 							writer.setValue("global.mtu", mCurrentProfile.getMTU());
 							writer.setValue("global.nat_keepalive", mCurrentProfile.getNATKeepAlive());

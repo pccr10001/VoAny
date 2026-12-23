@@ -113,6 +113,26 @@ preconditions and call-session timers, remain documented in `CALL-STATUS.md` and
 guaranteed QoS bearer. Android may terminate foreground services on user force-stop;
 START_STICKY is not a promise of uninterrupted service.
 
+## SOCKS5 upstream proxy
+
+The optional upstream SOCKS5 proxy is configured in Advanced settings and requires
+the lwIP backend. `VoAnyService` still resolves the real ePDG address and applies
+the existing ePDG IP failover, then starts `Socks5TunnelRelay`. The relay binds
+an ephemeral high port on `127.0.0.2` and opens a SOCKS5 UDP association to the
+proxy (optionally with RFC 1929 username/password authentication). The saved
+strongSwan profile points at that loopback gateway and the relay's actual port
+instead of the real ePDG. Because
+the configured port is not 500, strongSwan uses UDP-encapsulated IKE/ESP from the
+first exchange; this also keeps the relay off privileged ports. The relay forwards
+IKE and ESP payloads to the real ePDG NAT-T port through the proxy and presents
+responses back to strongSwan from the loopback gateway. IKE sockets are kept off
+the Android network in this mode, MOBIKE is not negotiated, and path changes
+rebuild the tunnel.
+
+The proxy must support UDP ASSOCIATE because IKE/ESP are UDP. `Socks5Client` also
+implements TCP CONNECT with IPv4/IPv6/domain targets, but the ePDG tunnel does not
+use that path.
+
 ## Preserved backup
 
 IPv6 address selection, dual-stack lwIP interface installation, and MOBIKE
