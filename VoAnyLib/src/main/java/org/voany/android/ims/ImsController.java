@@ -237,11 +237,15 @@ public final class ImsController {
                         instanceId = java.util.UUID.randomUUID().toString();
                         preferences.edit().putString("sipInstance", instanceId).apply();
                     }
+                    String pani = Pani.build(
+                            preferences.getBoolean("paniCountryEnable", true),
+                            preferences.getString("paniCountry", ""),
+                            sim.getString("mcc"));
                     created = new ImsRegistration(new ImsRegistration.Identity(sim.getString("impi"),
                             sim.getString("impu"), sim.getString("imsDomain")), transport,
                             (rand, autn) -> authenticate(subscription, rand, autn), text -> {
                                 synchronized (ImsController.class) { if (token == generation) event(text); }
-                            }, instanceId);
+                            }, instanceId, pani);
                 } catch (Exception e) { transport.close(); throw e; }
                 org.voany.android.sms.SmsSession createdSms;
                 try { createdSms = new org.voany.android.sms.SmsSession(context, created, subscription, sim.getString("smsc", ""), sim.getString("psiSmsc", "")); }

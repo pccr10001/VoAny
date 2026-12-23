@@ -9,6 +9,7 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.*;
@@ -66,8 +67,8 @@ final class SettingsTab {
 
     // Advanced Card
     private final LinearLayout advancedBody;
-    private final EditText gatewayInput, smscInput, smsGatewayInput;
-    private final MaterialSwitch lwipSwitch, ipv6Switch;
+    private final EditText gatewayInput, smscInput, smsGatewayInput, paniCountryInput;
+    private final MaterialSwitch lwipSwitch, ipv6Switch, paniCountrySwitch;
     private final MaterialSwitch socks5Switch;
     private final EditText socks5HostInput, socks5PortInput, socks5DnsInput, socks5UserInput, socks5PasswordInput;
     private boolean updatingSwitches;
@@ -372,6 +373,19 @@ final class SettingsTab {
         socks5Note.setPadding(dp(2), dp(6), dp(2), 0);
         advancedBody.addView(socks5Note, new LinearLayout.LayoutParams(-1, -2));
 
+        advancedBody.addView(label("P-Access-Network-Info Country"));
+        paniCountrySwitch = new MaterialSwitch(ctx);
+        paniCountrySwitch.setText("Report home country (country=XX)");
+        paniCountrySwitch.setTextColor(UiKit.color(ctx, R.color.voany_ink));
+        paniCountrySwitch.setChecked(VoAny.preferences().getBoolean("paniCountryEnable", true));
+        advancedBody.addView(paniCountrySwitch, new LinearLayout.LayoutParams(-1, -2));
+        paniCountryInput = styledInput("Auto from SIM MCC (e.g. GB)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        paniCountryInput.setFilters(new InputFilter[]{new InputFilter.AllCaps(),
+                new InputFilter.LengthFilter(2)});
+        advancedBody.addView(paniCountryInput, new LinearLayout.LayoutParams(-1, -2));
+        advancedBody.addView(outlinedButton("Save PANI Settings", this::savePaniSettings), btnLp());
+
         advancedBody.addView(label("ePDG Host Override (selected SIM)"));
         gatewayInput = styledInput("Automatic from SIM", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         advancedBody.addView(gatewayInput, new LinearLayout.LayoutParams(-1, -2));
@@ -502,6 +516,8 @@ final class SettingsTab {
         updatingSwitches = true;
         socks5Switch.setChecked(VoAny.preferences().getBoolean("socks5", false));
         updatingSwitches = previous;
+        paniCountrySwitch.setChecked(VoAny.preferences().getBoolean("paniCountryEnable", true));
+        paniCountryInput.setText(VoAny.preferences().getString("paniCountry", ""));
     }
 
     private void persistSocksFields(boolean requireHost) {
@@ -556,6 +572,23 @@ final class SettingsTab {
         VoAny.preferences().edit().putBoolean("socks5", enabled).apply();
         VoAny.publishIdleSnapshot();
         host.onToast("SOCKS5 upstream settings saved");
+    }
+
+    private void savePaniSettings() {
+        if (VoAny.running) throw new IllegalStateException("Stop service before changing PANI settings");
+        String country = paniCountryInput.getText().toString().trim()
+                .toUpperCase(Locale.ROOT).replaceAll("[^A-Z]", "");
+        if (!country.isEmpty() && country.length() != 2) {
+            throw new IllegalArgumentException("Country must be an ISO alpha-2 code such as GB, or empty to derive it from the SIM MCC");
+        }
+        VoAny.preferences().edit()
+                .putBoolean("paniCountryEnable", paniCountrySwitch.isChecked())
+                .putString("paniCountry", country)
+                .apply();
+        paniCountryInput.setText(country);
+        host.onToast(country.isEmpty()
+                ? "PANI country will follow the SIM MCC"
+                : "PANI country set to " + country);
     }
 
     private void saveEpdgOverride() {
@@ -737,6 +770,8 @@ final class SettingsTab {
         updatingSwitches = true;
         lwipSwitch.setEnabled(!state.running);
         ipv6Switch.setEnabled(!state.running);
+        paniCountrySwitch.setEnabled(!state.running);
+        paniCountryInput.setEnabled(!state.running);
         lwipSwitch.setChecked(VoAny.preferences().getBoolean("lwip", true));
         ipv6Switch.setChecked(VoAny.preferences().getBoolean("preferIpv6", false));
         socks5Switch.setEnabled(!state.running);
@@ -746,6 +781,7 @@ final class SettingsTab {
         socks5DnsInput.setEnabled(!state.running);
         socks5UserInput.setEnabled(!state.running);
         socks5PasswordInput.setEnabled(!state.running);
+        paniCountrySwitch.setChecked(VoAny.preferences().getBoolean("paniCountryEnable", true));
         updatingSwitches = false;
     }
 
