@@ -49,6 +49,12 @@ public final class VoAny {
         return context().getSharedPreferences("voany", Context.MODE_PRIVATE);
     }
 
+    /** Human-readable tunnel backend label for state/status surfaces. */
+    public static String backendLabel() {
+        if (!preferences().getBoolean("lwip", true)) return "Android VPN";
+        return preferences().getBoolean("socks5", false) ? "lwIP + SOCKS5" : "lwIP";
+    }
+
     public static boolean authorized() {
         try {
             return Shizuku.pingBinder() && Shizuku.checkSelfPermission() == 0;
@@ -102,7 +108,7 @@ public final class VoAny {
         boolean simConn = SimBridge.isConnected();
         int sub = subscription();
         String net = network;
-        String backend = preferences().getBoolean("lwip", true) ? "lwIP" : "Android VPN";
+        String backend = backendLabel();
         VoAnyState.Phase phase;
         String msg = message;
         if (!auth) {
@@ -169,7 +175,7 @@ public final class VoAny {
         if (running) return;
         running = true;
         message = "Starting service...";
-        String backend = preferences().getBoolean("lwip", true) ? "lwIP" : "Android VPN";
+        String backend = backendLabel();
         publishState(new VoAnyState(
                 VoAnyState.Phase.STARTING, true, false, false, false, false,
                 true, SimBridge.isConnected(), subscription(), network,
