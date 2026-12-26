@@ -90,7 +90,7 @@ public final class SimBridge {
         if (isConnected()) return;
         Shizuku.bindUserService(new Shizuku.UserServiceArgs(
                 new ComponentName(context, SimUserService.class))
-                .daemon(false).processNameSuffix("sim").debuggable(false).version(13), connection);
+                .daemon(false).processNameSuffix("sim").debuggable(false).version(14), connection);
     }
 
     public static ISimBridge get() {

@@ -39,6 +39,29 @@ public final class SmsSession implements Closeable {
     public static String gateway(String value){
         if(value==null || !value.matches("(?:sips?|tel):[^\\s<>\"\\\\]+"))throw new IllegalArgumentException("Enter a SIP or tel URI for SMSC / IP-SM-GW");return value;
     }
+    /** Extract a numeric E.164 / dialable user address from a tel:, sip:, or sips: URI. */
+    public static String numericFromUri(String uri){
+        if(uri==null)return null;
+        String s=uri.trim();
+        if(s.isEmpty())return null;
+        String candidate;
+        if(s.regionMatches(true,0,"tel:",0,4)){
+            candidate=s.substring(4);
+            int semi=candidate.indexOf(';');
+            if(semi>=0)candidate=candidate.substring(0,semi);
+        }else if(s.regionMatches(true,0,"sip:",0,4) || s.regionMatches(true,0,"sips:",0,5)){
+            int colon=s.indexOf(':');
+            int at=s.indexOf('@',colon+1);
+            if(at<0)return null;
+            candidate=s.substring(colon+1,at);
+            int semi=candidate.indexOf(';');
+            if(semi>=0)candidate=candidate.substring(0,semi);
+        }else{
+            return null;
+        }
+        candidate=candidate.replaceAll("[\\s\\-.()]","");
+        return candidate.matches("\\+?[0-9]{1,20}") ? candidate : null;
+    }
     private SharedPreferences preferences(){return context.getSharedPreferences("voany",Context.MODE_PRIVATE);}
     private void ready(){if(closed || !registration.isRegistered())throw new IllegalStateException("Register IMS before sending SMS");}
     public void send(String destination,String text,boolean deliveryReport,LongConsumer success,Consumer<String> failure){
@@ -46,9 +69,28 @@ public final class SmsSession implements Closeable {
         ready();sender.execute(()->{
             long id=-1;int attempted=0;List<SmsCodec.Part> parts=Collections.emptyList();
             try{
-                ready();String smsc=preferences().getString("smsc."+subscription,"").trim();if(smsc.isEmpty())smsc=defaultSmsc;
-                smsc=SmsCodec.number(smsc);
+                ready();
                 String customGateway=preferences().getString("smsGateway."+subscription,"").trim();
+                String rawOverride=preferences().getString("smsc."+subscription,"").trim();
+                String smsc;
+                if(!rawOverride.isEmpty()){
+                    smsc=org.voany.android.SimUserService.parseSmscAddress(rawOverride);
+                    if(smsc==null)throw new IllegalArgumentException("Invalid IMS SMSC Override; enter digits with optional leading +");
+                }else{
+                    smsc=org.voany.android.SimUserService.parseSmscAddress(defaultSmsc);
+                    if(smsc==null){
+                        try{
+                            if(org.voany.android.SimBridge.isConnected()){
+                                smsc=org.voany.android.SimUserService.parseSmscAddress(
+                                        org.voany.android.SimBridge.get().getSim(subscription).getString("smsc",""));
+                            }
+                        }catch(Exception ignored){}
+                    }
+                    if(smsc==null)smsc=numericFromUri(customGateway);
+                    if(smsc==null)smsc=numericFromUri(simPsiSmsc);
+                    if(smsc==null)throw new IllegalStateException("SIM SMSC unavailable; set IMS SMSC Override in Advanced settings");
+                }
+                smsc=SmsCodec.number(smsc);
                 String domain=registration.identity().domain;
                 // 3GPP TS 24.341 Section 5.3.1.2: prefer custom gateway > SIM EF_PSISMSC > sip:<smsc>@<domain>
                 String target=!customGateway.isEmpty() ? customGateway

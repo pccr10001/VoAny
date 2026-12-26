@@ -43,7 +43,7 @@ public final class ChatActivity extends AppCompatActivity {
 
     static void open(Context context, String peerNumber) {
         Intent intent = new Intent(context, ChatActivity.class);
-        intent.putExtra(EXTRA_PEER, peerNumber == null ? "" : peerNumber.trim());
+        intent.putExtra(EXTRA_PEER, peerNumber == null ? "" : normalizePhone(peerNumber.trim()));
         context.startActivity(intent);
     }
 
@@ -213,7 +213,7 @@ public final class ChatActivity extends AppCompatActivity {
         sending = true;
         updateComposerState();
         try {
-            VoAny.sendSms(peer, text, deliveryReport,
+            VoAny.sendSms(normalizePhone(peer), text, deliveryReport,
                     id -> main.post(() -> {
                         sending = false;
                         if (isDestroyed()) return;

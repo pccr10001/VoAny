@@ -188,6 +188,7 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     private final java.util.Map<Integer, String> imsiCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<Integer, String> smscCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<Integer, String> psiSmscCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override public Bundle getSim(int id) {
@@ -219,30 +220,19 @@ public class SimUserService extends ISimBridge.Stub {
                     b.putString("imsIdentitySource", "IMSI");
                 }
             }
-            try {
-                String impi = (String) TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
-                String domain = (String) TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
-                String[] impus = (String[]) TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
-                if (impi != null && !impi.isEmpty() && domain != null && !domain.isEmpty()
-                        && impus != null && impus.length > 0 && impus[0] != null && !impus[0].isEmpty()) {
-                    b.putString("impi", impi); b.putString("impu", impus[0]); b.putString("imsDomain", domain);
-                    b.putString("imsIdentitySource", "ISIM");
-                }
-            } catch (ReflectiveOperationException e) {
-                if (e.getCause() instanceof SecurityException) {
-                    Log.w(TAG, "ISIM identity denied: " + e.getCause().getMessage());
-                }
+            String[] isim = readIsimIdentity(tm);
+            if (isim != null) {
+                b.putString("impi", isim[0]);
+                b.putString("impu", isim[1]);
+                b.putString("imsDomain", isim[2]);
+                b.putString("imsIdentitySource", "ISIM");
             }
-            try {
-                String smsc = shell.getSystemService(android.telephony.SmsManager.class).createForSubscriptionId(id).getSmscAddress();
-                if (smsc != null) { smsc = smsc.trim(); if (smsc.matches("\\+?[0-9]{1,20}")) b.putString("smsc", smsc); }
-            } catch (RuntimeException e) {
-                if (e instanceof SecurityException) {
-                    Log.w(TAG, "getSmscAddress denied: " + e.getMessage());
-                }
+            String smsc = readSmsc(tm, id);
+            if (smsc != null) {
+                b.putString("smsc", smsc);
             }
             String psiSmsc = psiSmscCache.computeIfAbsent(id, k -> {
-                String found = readPsiSmsc(tm);
+                String found = readPsiSmsc(tm, id);
                 return found == null ? "" : found;
             });
             if (!psiSmsc.isEmpty()) {
@@ -274,8 +264,174 @@ public class SimUserService extends ISimBridge.Stub {
         return null;
     }
 
+    private static String[] readIsimIdentity(TelephonyManager tm) {
+        try {
+            String impi = (String) TelephonyManager.class.getMethod("getIsimImpi").invoke(tm);
+            String domain = (String) TelephonyManager.class.getMethod("getIsimDomain").invoke(tm);
+            String[] impus = (String[]) TelephonyManager.class.getMethod("getIsimImpu").invoke(tm);
+            if (impi != null && !impi.isEmpty() && domain != null && !domain.isEmpty()
+                    && impus != null && impus.length > 0 && impus[0] != null && !impus[0].isEmpty()) {
+                return new String[]{impi, impus[0], domain};
+            }
+        } catch (ReflectiveOperationException e) {
+            if (e.getCause() instanceof SecurityException) {
+                Log.w(TAG, "ISIM identity denied: " + e.getCause().getMessage());
+            }
+        }
+        return null;
+    }
+
+    private String readSmsc(TelephonyManager tm, int id) {
+        String cached = smscCache.get(id);
+        if (cached != null) return cached;
+        String smsc = null;
+        try {
+            android.telephony.SmsManager smsManager = shell.getSystemService(android.telephony.SmsManager.class);
+            if (smsManager != null) {
+                String raw = smsManager.createForSubscriptionId(id).getSmscAddress();
+                smsc = parseSmscAddress(raw);
+                if (smsc == null && raw != null && !raw.trim().isEmpty()) {
+                    Log.w(TAG, "getSmscAddress unparseable len=" + raw.length());
+                }
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "getSmscAddress denied: " + e.getMessage());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "getSmscAddress failed: " + e.getClass().getSimpleName());
+        }
+        if (smsc == null && Process.myUid() == Process.ROOT_UID) {
+            smsc = readSmscAsShell(id);
+        }
+        if (smsc == null) {
+            smsc = readEfSmsp(tm, id);
+        }
+        if (smsc != null) {
+            smscCache.put(id, smsc);
+        }
+        return smsc;
+    }
+
+    /** Normalize 3GPP TS 27.005 +CSCA / SmsManager.getSmscAddress() strings into +?[0-9]{1,20}. */
+    public static String parseSmscAddress(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        if (s.regionMatches(true, 0, "+CSCA:", 0, 6)) {
+            s = s.substring(6).trim();
+            if (s.isEmpty()) return null;
+        }
+        String addrPart;
+        int tosca = -1;
+        if (s.startsWith("\"")) {
+            int endQuote = s.indexOf('"', 1);
+            if (endQuote < 0) return null;
+            addrPart = s.substring(1, endQuote).trim();
+            String rest = s.substring(endQuote + 1).trim();
+            if (!rest.isEmpty()) {
+                if (!rest.startsWith(",")) return null;
+                tosca = parseTosca(rest.substring(1));
+                if (tosca == -2) return null;
+            }
+        } else {
+            int comma = s.indexOf(',');
+            if (comma >= 0) {
+                addrPart = s.substring(0, comma).trim();
+                tosca = parseTosca(s.substring(comma + 1));
+                if (tosca == -2) return null;
+            } else {
+                addrPart = s;
+            }
+        }
+        addrPart = addrPart.replaceAll("[\\s\\-()]", "");
+        if (addrPart.matches("(?i)002b(?:003[0-9])+")
+                || (addrPart.length() > 20 && (addrPart.length() % 4) == 0 && addrPart.matches("(?:003[0-9])+"))) {
+            StringBuilder decoded = new StringBuilder(addrPart.length() / 4);
+            for (int i = 0; i < addrPart.length(); i += 4) {
+                decoded.append((char) Integer.parseInt(addrPart.substring(i, i + 4), 16));
+            }
+            addrPart = decoded.toString();
+        }
+        if (!addrPart.startsWith("+") && tosca >= 128 && tosca <= 255 && ((tosca >> 4) & 0x07) == 0x01) {
+            addrPart = "+" + addrPart;
+        }
+        return addrPart.matches("\\+?[0-9]{1,20}") ? addrPart : null;
+    }
+
+    private static int parseTosca(String afterComma) {
+        String field = afterComma;
+        int nextComma = field.indexOf(',');
+        if (nextComma >= 0) field = field.substring(0, nextComma);
+        field = field.trim();
+        if (field.isEmpty()) return -1;
+        if (!field.matches("[0-9]{1,3}")) return -2;
+        return Integer.parseInt(field);
+    }
+
+    /** Parse 3GPP TS 31.102 Section 4.2.28 EF_SMSP (0x6F42) record for TS-Service Centre Address. */
+    public static String parseEfSmspRecord(byte[] record) {
+        if (record == null) return null;
+        int end = record.length;
+        if (end >= 2 && (record[end - 2] & 0xFF) == 0x90 && (record[end - 1] & 0xFF) == 0x00) {
+            end -= 2;
+        }
+        if (end < 28) return null;
+        int base = end - 28;
+        int pi = record[base] & 0xFF;
+        // Bit 2 (0x02): 0 = TS-Service Centre Address present, 1 = absent.
+        if ((pi & 0x02) != 0) return null;
+        int addrBytes = record[base + 13] & 0xFF;
+        if (addrBytes < 2 || addrBytes > 11) return null;
+        int tonNpi = record[base + 14] & 0xFF;
+        StringBuilder sb = new StringBuilder(((tonNpi >> 4) & 0x07) == 0x01 ? "+" : "");
+        boolean seenFiller = false;
+        for (int i = 0; i < addrBytes - 1; i++) {
+            int octet = record[base + 15 + i] & 0xFF;
+            int lo = octet & 0x0F;
+            int hi = (octet >> 4) & 0x0F;
+            for (int n = 0; n < 2; n++) {
+                int nibble = n == 0 ? lo : hi;
+                if (nibble <= 9) {
+                    if (seenFiller) return null;
+                    sb.append((char) ('0' + nibble));
+                } else if (nibble == 0x0F) {
+                    seenFiller = true;
+                } else {
+                    return null;
+                }
+            }
+        }
+        String result = sb.toString();
+        return result.matches("\\+?[0-9]{1,20}") ? result : null;
+    }
+
+    private static String readSmscAsShell(int id) {
+        String raw = callTelephonyStringAsShell(
+                "isms",
+                "com.android.internal.telephony.ISms",
+                "getSmscAddressFromIccEfForSubscriber",
+                new Class<?>[][]{
+                        {int.class, String.class, String.class},
+                        {int.class, String.class}
+                },
+                new Object[][]{
+                        {id, "com.android.shell", null},
+                        {id, "com.android.shell"}
+                });
+        String smsc = parseSmscAddress(raw);
+        if (smsc != null) {
+            Log.i(TAG, "SMSC read via shell isms IPC len=" + smsc.length());
+            return smsc;
+        }
+        if (raw != null && !raw.trim().isEmpty()) {
+            Log.w(TAG, "SMSC via shell isms unparseable len=" + raw.length());
+        }
+        return null;
+    }
+
     private static String readSubscriberIdAsShell(int id) {
-        String imsi = callPhoneSubInfoAsShell(
+        String imsi = callTelephonyStringAsShell(
+                "iphonesubinfo",
+                "com.android.internal.telephony.IPhoneSubInfo",
                 "getSubscriberIdForSubscriber",
                 new Class<?>[][]{
                         {int.class, String.class, String.class}
@@ -291,7 +447,9 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     private static String authenticateViaShell(int id, int appType, int authType, String challengeB64) {
-        String resp = callPhoneSubInfoAsShell(
+        String resp = callTelephonyStringAsShell(
+                "iphonesubinfo",
+                "com.android.internal.telephony.IPhoneSubInfo",
                 "getIccSimChallengeResponse",
                 new Class<?>[][]{
                         {int.class, int.class, int.class, String.class, String.class, String.class},
@@ -308,14 +466,14 @@ public class SimUserService extends ISimBridge.Stub {
         return null;
     }
 
-    private static String callPhoneSubInfoAsShell(String methodName,
-            Class<?>[][] paramCandidates, Object[][] argCandidates) {
+    private static List<String> buildServiceCallCommand(String serviceName, String interfaceName,
+            String methodName, Class<?>[][] paramCandidates, Object[][] argCandidates) {
         try {
-            Class<?> stubClass = Class.forName("com.android.internal.telephony.IPhoneSubInfo$Stub");
+            Class<?> stubClass = Class.forName(interfaceName + "$Stub");
             java.lang.reflect.Field txField = stubClass.getDeclaredField("TRANSACTION_" + methodName);
             txField.setAccessible(true);
             int txCode = txField.getInt(null);
-            Class<?> ifaceClass = Class.forName("com.android.internal.telephony.IPhoneSubInfo");
+            Class<?> ifaceClass = Class.forName(interfaceName);
             int matched = -1;
             for (int i = 0; i < paramCandidates.length; i++) {
                 try {
@@ -326,7 +484,7 @@ public class SimUserService extends ISimBridge.Stub {
                 }
             }
             if (matched < 0) {
-                Log.w(TAG, methodName + " via shell: no matching IPhoneSubInfo signature");
+                Log.w(TAG, methodName + " via shell: no matching " + interfaceName + " signature");
                 return null;
             }
             List<String> cmd = new ArrayList<>();
@@ -334,7 +492,7 @@ public class SimUserService extends ISimBridge.Stub {
             // "--" stops getopt(argc, argv, "h?") in service.cpp from parsing "-1" as an option.
             cmd.add("--");
             cmd.add("call");
-            cmd.add("iphonesubinfo");
+            cmd.add(serviceName);
             cmd.add(String.valueOf(txCode));
             Class<?>[] params = paramCandidates[matched];
             Object[] args = argCandidates[matched];
@@ -352,7 +510,7 @@ public class SimUserService extends ISimBridge.Stub {
                     }
                 }
             }
-            return runServiceCallAsShell(cmd, methodName);
+            return cmd;
         } catch (Exception e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             Log.w(TAG, methodName + " via shell setup failed: "
@@ -361,17 +519,64 @@ public class SimUserService extends ISimBridge.Stub {
         }
     }
 
+    private static String callTelephonyStringAsShell(String serviceName, String interfaceName,
+            String methodName, Class<?>[][] paramCandidates, Object[][] argCandidates) {
+        List<String> cmd = buildServiceCallCommand(serviceName, interfaceName, methodName,
+                paramCandidates, argCandidates);
+        if (cmd == null) return null;
+        byte[] raw = runServiceCallParcelAsShell(cmd, methodName);
+        if (raw == null) return null;
+        Parcel reply = Parcel.obtain();
+        try {
+            reply.unmarshall(raw, 0, raw.length);
+            reply.setDataPosition(0);
+            reply.readException();
+            return reply.readString();
+        } catch (Throwable t) {
+            Log.w(TAG, methodName + " via shell remote error: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return null;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static byte[] callTelephonyBytesAsShell(String serviceName, String interfaceName,
+            String methodName, Class<?>[][] paramCandidates, Object[][] argCandidates) {
+        List<String> cmd = buildServiceCallCommand(serviceName, interfaceName, methodName,
+                paramCandidates, argCandidates);
+        if (cmd == null) return null;
+        byte[] raw = runServiceCallParcelAsShell(cmd, methodName);
+        if (raw == null) return null;
+        Parcel reply = Parcel.obtain();
+        try {
+            reply.unmarshall(raw, 0, raw.length);
+            reply.setDataPosition(0);
+            reply.readException();
+            return reply.createByteArray();
+        } catch (Throwable t) {
+            Log.w(TAG, methodName + " via shell remote error: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
+            return null;
+        } finally {
+            reply.recycle();
+        }
+    }
+
     @SuppressWarnings("deprecation")
-    private static String runServiceCallAsShell(List<String> cmd, String label) {
+    private static byte[] runServiceCallParcelAsShell(List<String> cmd, String label) {
         final byte[][] rawHolder = new byte[1][];
         final String[] errHolder = new String[1];
         final java.lang.Process[] procHolder = new java.lang.Process[1];
+        final boolean dropToShell = Process.myUid() == Process.ROOT_UID;
         Thread worker = new Thread(() -> {
             java.lang.Process proc = null;
             try {
-                // Bionic setgid/setuid are per-thread raw syscalls; ART uses vfork() on this thread.
-                Os.setgid(Process.SHELL_UID);
-                Os.setuid(Process.SHELL_UID);
+                if (dropToShell) {
+                    // Bionic setgid/setuid are per-thread raw syscalls; ART uses vfork() on this thread.
+                    Os.setgid(Process.SHELL_UID);
+                    Os.setuid(Process.SHELL_UID);
+                }
                 proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
                 procHolder[0] = proc;
                 java.io.InputStream in = proc.getInputStream();
@@ -436,19 +641,7 @@ public class SimUserService extends ISimBridge.Stub {
             Log.w(TAG, label + " via shell failed: " + errHolder[0]);
             return null;
         }
-        Parcel reply = Parcel.obtain();
-        try {
-            reply.unmarshall(raw, 0, raw.length);
-            reply.setDataPosition(0);
-            reply.readException();
-            return reply.readString();
-        } catch (Throwable t) {
-            Log.w(TAG, label + " via shell remote error: "
-                    + t.getClass().getSimpleName() + ": " + t.getMessage());
-            return null;
-        } finally {
-            reply.recycle();
-        }
+        return raw;
     }
 
     /** Parse `service call` Parcel hex dump into raw bytes in native word order. */
@@ -492,47 +685,87 @@ public class SimUserService extends ISimBridge.Stub {
         return buf.array();
     }
 
-    /** 3GPP TS 31.102 Section 4.2.91 / TS 31.103 Section 4.2.15 EF_PSISMSC (0x6FE5) reader. */
-    private static String readPsiSmsc(TelephonyManager tm) {
-        String[] paths = new String[]{"3F007F10", "3F007FFF"};
+    private static byte[] exchangeSimIo(TelephonyManager tm, int id, int fileId, int command,
+            int p1, int p2, int p3, String path) throws Exception {
         try {
             Method io = TelephonyManager.class.getMethod("iccExchangeSimIO",
                     int.class, int.class, int.class, int.class, int.class, String.class);
-            for (String path : paths) {
-                try {
-                    byte[] resp = (byte[]) io.invoke(tm, 0x6FE5, 0xB2, 1, 4, 0, path);
-                    if (resp != null && resp.length == 2 && (resp[0] & 0xFF) == 0x6C) {
-                        resp = (byte[]) io.invoke(tm, 0x6FE5, 0xB2, 1, 4, resp[1] & 0xFF, path);
-                    }
-                    String uri = parsePsiSmscTlv(resp);
-                    if (uri == null) {
-                        byte[] fcp = (byte[]) io.invoke(tm, 0x6FE5, 0xC0, 0, 0, 15, path);
-                        int recLen = parseFcpRecordLength(fcp);
-                        if (recLen > 0) {
-                            resp = (byte[]) io.invoke(tm, 0x6FE5, 0xB2, 1, 4, recLen, path);
-                            uri = parsePsiSmscTlv(resp);
-                        }
-                    }
-                    if (uri != null) {
-                        android.util.Log.i("VoAnySim", "EF_PSISMSC (" + path + ") scheme="
-                                + uri.split(":", 2)[0] + " len=" + uri.length());
-                        return uri;
-                    }
-                    String sw = (resp != null && resp.length >= 2)
-                            ? String.format(java.util.Locale.ROOT, "%02X%02X",
-                                    resp[resp.length - 2] & 0xFF, resp[resp.length - 1] & 0xFF)
-                            : "none";
-                    android.util.Log.i("VoAnySim", "EF_PSISMSC (" + path + ") empty/absent len="
-                            + (resp == null ? -1 : resp.length) + " sw=" + sw);
-                } catch (Exception e) {
-                    Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    android.util.Log.i("VoAnySim", "EF_PSISMSC (" + path + ") err=" + cause.getClass().getSimpleName());
-                }
-            }
+            return (byte[]) io.invoke(tm, fileId, command, p1, p2, p3, path);
         } catch (Exception e) {
-            android.util.Log.i("VoAnySim", "EF_PSISMSC unavailable: " + e.getClass().getSimpleName());
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof SecurityException && Process.myUid() == Process.ROOT_UID) {
+                return callTelephonyBytesAsShell(
+                        "phone",
+                        "com.android.internal.telephony.ITelephony",
+                        "iccExchangeSimIOForSubscriber",
+                        new Class<?>[][]{
+                                {int.class, int.class, int.class, int.class, int.class, int.class, String.class, String.class, String.class},
+                                {int.class, int.class, int.class, int.class, int.class, int.class, String.class, String.class},
+                                {int.class, int.class, int.class, int.class, int.class, int.class, String.class}
+                        },
+                        new Object[][]{
+                                {id, fileId, command, p1, p2, p3, path, "com.android.shell", null},
+                                {id, fileId, command, p1, p2, p3, path, "com.android.shell"},
+                                {id, fileId, command, p1, p2, p3, path}
+                        });
+            }
+            throw e;
+        }
+    }
+
+    private static String readLinearFixedRecord1(TelephonyManager tm, int id, int fileId,
+            String label, java.util.function.Function<byte[], String> parser) {
+        String[] paths = new String[]{"3F007F10", "3F007FFF"};
+        for (String path : paths) {
+            try {
+                byte[] resp = exchangeSimIo(tm, id, fileId, 0xB2, 1, 4, 0, path);
+                if (resp != null && resp.length == 2 && (resp[0] & 0xFF) == 0x6C) {
+                    resp = exchangeSimIo(tm, id, fileId, 0xB2, 1, 4, resp[1] & 0xFF, path);
+                }
+                String value = parser.apply(resp);
+                if (value == null) {
+                    byte[] fcp = exchangeSimIo(tm, id, fileId, 0xC0, 0, 0, 15, path);
+                    int recLen = parseFcpRecordLength(fcp);
+                    if (recLen > 0) {
+                        resp = exchangeSimIo(tm, id, fileId, 0xB2, 1, 4, recLen, path);
+                        value = parser.apply(resp);
+                    }
+                }
+                if (value != null) {
+                    return value;
+                }
+                String sw = (resp != null && resp.length >= 2)
+                        ? String.format(java.util.Locale.ROOT, "%02X%02X",
+                                resp[resp.length - 2] & 0xFF, resp[resp.length - 1] & 0xFF)
+                        : "none";
+                Log.i(TAG, label + " (" + path + ") empty/absent len="
+                        + (resp == null ? -1 : resp.length) + " sw=" + sw);
+            } catch (Exception e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                Log.i(TAG, label + " (" + path + ") err=" + cause.getClass().getSimpleName());
+            }
         }
         return null;
+    }
+
+    /** 3GPP TS 31.102 Section 4.2.28 EF_SMSP (0x6F42) reader. */
+    private static String readEfSmsp(TelephonyManager tm, int id) {
+        String smsc = readLinearFixedRecord1(tm, id, 0x6F42, "EF_SMSP",
+                SimUserService::parseEfSmspRecord);
+        if (smsc != null) {
+            Log.i(TAG, "EF_SMSP ok len=" + smsc.length());
+        }
+        return smsc;
+    }
+
+    /** 3GPP TS 31.102 Section 4.2.91 / TS 31.103 Section 4.2.15 EF_PSISMSC (0x6FE5) reader. */
+    private static String readPsiSmsc(TelephonyManager tm, int id) {
+        String uri = readLinearFixedRecord1(tm, id, 0x6FE5, "EF_PSISMSC",
+                SimUserService::parsePsiSmscTlv);
+        if (uri != null) {
+            Log.i(TAG, "EF_PSISMSC scheme=" + uri.split(":", 2)[0] + " len=" + uri.length());
+        }
+        return uri;
     }
 
     /** Extract linear-fixed record length from UICC FCP TLV (0x62 -> 0x82) or 2G SIM GET RESPONSE. */
@@ -588,7 +821,7 @@ public class SimUserService extends ISimBridge.Stub {
     }
 
     @Override public byte[] authenticateIms(int id, byte[] rand, byte[] autn) {
-        boolean isim = "ISIM".equals(getSim(id).getString("imsIdentitySource"));
+        boolean isim = readIsimIdentity(phone(id)) != null;
         return authenticateApplication(id, rand, autn, isim ? TelephonyManager.APPTYPE_ISIM : TelephonyManager.APPTYPE_USIM);
     }
 

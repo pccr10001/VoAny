@@ -612,7 +612,14 @@ final class SettingsTab {
         if (VoAny.subscription() < 0) throw new IllegalStateException("Select a SIM first");
         String centre = smscInput.getText().toString().trim();
         String uri = smsGatewayInput.getText().toString().trim();
-        if (!centre.isEmpty()) org.voany.android.sms.SmsCodec.number(centre);
+        if (!centre.isEmpty()) {
+            String normalized = org.voany.android.SimUserService.parseSmscAddress(centre);
+            if (normalized == null) {
+                throw new IllegalArgumentException("Invalid IMS SMSC Override; enter digits with optional leading +");
+            }
+            centre = normalized;
+            smscInput.setText(centre);
+        }
         if (!uri.isEmpty()) org.voany.android.sms.SmsSession.gateway(uri);
         VoAny.preferences().edit()
                 .putString("smsc." + VoAny.subscription(), centre)
