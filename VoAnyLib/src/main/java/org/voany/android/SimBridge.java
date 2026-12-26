@@ -90,12 +90,14 @@ public final class SimBridge {
         if (isConnected()) return;
         Shizuku.bindUserService(new Shizuku.UserServiceArgs(
                 new ComponentName(context, SimUserService.class))
-                .daemon(false).processNameSuffix("sim").debuggable(false).version(9), connection);
+                .daemon(false).processNameSuffix("sim").debuggable(false).version(13), connection);
     }
 
     public static ISimBridge get() {
         ISimBridge bridge = service;
-        if (bridge == null) throw new IllegalStateException("Shizuku SIM service is not connected");
+        if (bridge == null || !bridge.asBinder().pingBinder()) {
+            throw new IllegalStateException("Shizuku SIM service is not connected");
+        }
         return bridge;
     }
 

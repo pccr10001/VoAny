@@ -838,4 +838,35 @@ public class LteStandardsTest {
         assertEquals(64, SimUserService.parseFcpRecordLength(fcp));
         assertEquals(-1, SimUserService.parseFcpRecordLength(new byte[]{0x6A, (byte) 0x82}));
     }
+
+    @Test public void simServiceCallParcelParsing() {
+        // Multi-line AOSP Parcel::print format with header + UTF-16 string words
+        String multiLine = "Result: Parcel(\n"
+                + "  0x00000000: 00000000 00000003 00310033 00000030 '........3.1.0...'\n"
+                + "  0x00000010: deadbeef cafebabe                   '........')\n";
+        byte[] expectedMulti = ByteBuffer.allocate(24).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0x00000003).putInt(0x00310033)
+                .putInt(0x00000030).putInt(0xdeadbeef).putInt(0xcafebabe).array();
+        assertArrayEquals(expectedMulti, SimUserService.parseServiceCallParcelBytes(multiLine));
+
+        // Single-line Parcel dump (<= 16 bytes)
+        String singleLine = "Result: Parcel(00000000 ffffffff '........')";
+        byte[] expectedSingle = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0xffffffff).array();
+        assertArrayEquals(expectedSingle, SimUserService.parseServiceCallParcelBytes(singleLine));
+
+        // Embedded single quote and closing paren inside ASCII preview must not stop parsing early
+        String embedded = "Result: Parcel(\n"
+                + "  0x00000000: 00000000 00000001 '....')..'\n"
+                + "  0x00000008: 00000002          '....')\n";
+        byte[] expectedEmbedded = ByteBuffer.allocate(12).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0x00000001).putInt(0x00000002).array();
+        assertArrayEquals(expectedEmbedded, SimUserService.parseServiceCallParcelBytes(embedded));
+
+        // Rejection cases
+        assertNull(SimUserService.parseServiceCallParcelBytes(null));
+        assertNull(SimUserService.parseServiceCallParcelBytes("Result: Parcel(NULL)"));
+        assertNull(SimUserService.parseServiceCallParcelBytes("Result: Parcel(Error: 0xfffffffe \"denied\")"));
+        assertNull(SimUserService.parseServiceCallParcelBytes("service: Service iphonesubinfo does not exist"));
+    }
 }

@@ -158,6 +158,7 @@ public final class VoAny {
                     publishIdleSnapshot();
                 }
             } catch (Exception e) {
+                android.util.Log.w("VoAnySIM", "refreshNetwork failed", e);
                 if (!running && subscription() == selected) {
                     network = "UNKNOWN";
                     publishIdleSnapshot();

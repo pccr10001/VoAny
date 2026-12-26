@@ -176,11 +176,16 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
                 }
             });
         } catch (Exception e) {
+            android.util.Log.w("VoAnySIM", "poll failed", e);
+            String detail = e.getMessage();
+            String summary = (detail == null || detail.isEmpty())
+                    ? e.getClass().getSimpleName()
+                    : e.getClass().getSimpleName() + ": " + detail;
             main.post(() -> {
                 if (destroyed || stopping) return;
                 VoAny.network = "UNKNOWN";
                 if (VoAny.epdg || connecting || pendingConnect || SystemClock.elapsedRealtime() - started > 10_000L) {
-                    shutdown("Cannot verify SIM registration: " + e.getMessage());
+                    shutdown("Cannot verify SIM registration: " + summary);
                 } else {
                     SimBridge.bind(this);
                     publish(VoAnyState.Phase.STARTING, "Waiting for Shizuku SIM service...");
