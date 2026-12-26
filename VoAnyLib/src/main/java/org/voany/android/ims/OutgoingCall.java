@@ -41,6 +41,7 @@ public final class OutgoingCall {
     private List<String> dialogRoutes;
     private SipMessage invite;
     private String contactUser = "voany", instanceId;
+    private String accessNetworkInfo = Pani.ACCESS_TYPE;
     private static final String MMTEL = "urn:urn-7:3gpp-service.ims.icsi.mmtel";
 
     private int localCseq = 0;
@@ -54,6 +55,11 @@ public final class OutgoingCall {
         UUID.fromString(instance);
         contactUser = user;
         instanceId = instance;
+        return this;
+    }
+
+    public OutgoingCall accessNetworkInfo(String value) {
+        accessNetworkInfo = Pani.normalizeHeader(value);
         return this;
     }
 
@@ -133,7 +139,7 @@ public final class OutgoingCall {
         }
         if (extra != null) h.addAll(extra);
         add(h, "P-Preferred-Identity", "<" + from + ">");
-        add(h, "P-Access-Network-Info", "IEEE-802.11");
+        add(h, "P-Access-Network-Info", accessNetworkInfo);
         if (body.length > 0) add(h, "Content-Type", "application/sdp");
         return new SipMessage(method + " " + uri + " SIP/2.0", h, body);
     }

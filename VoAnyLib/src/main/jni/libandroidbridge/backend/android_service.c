@@ -1060,6 +1060,10 @@ static job_requeue_t initiate(private_android_service_t *this)
 		.fragmentation = FRAGMENTATION_YES,
 	};
 	peer_cfg_create_t peer = {
+		/* The SOCKS5 relay keeps the IKE destination fixed at loopback; path changes
+		 * are handled by rebuilding the tunnel instead of a MOBIKE exchange. */
+		.options = this->settings->get_bool(this->settings, "global.socks5", FALSE)
+			? OPT_NO_MOBIKE : 0,
 		.cert_policy = CERT_ALWAYS_SEND,
 		.unique = UNIQUE_REPLACE,
 		.rekey_time = 36000, /* 10h */

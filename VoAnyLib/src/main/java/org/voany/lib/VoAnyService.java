@@ -32,6 +32,7 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
     private volatile boolean destroyed, stopping;
     private volatile long generation;
     private IBinder watchedBinder;
+    private volatile Socks5TunnelRelay socksRelay;
     private long nextAttempt, started;
 
     private NetworkPaths.Candidate activePath;
@@ -175,11 +176,16 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
                 }
             });
         } catch (Exception e) {
+            android.util.Log.w("VoAnySIM", "poll failed", e);
+            String detail = e.getMessage();
+            String summary = (detail == null || detail.isEmpty())
+                    ? e.getClass().getSimpleName()
+                    : e.getClass().getSimpleName() + ": " + detail;
             main.post(() -> {
                 if (destroyed || stopping) return;
                 VoAny.network = "UNKNOWN";
                 if (VoAny.epdg || connecting || pendingConnect || SystemClock.elapsedRealtime() - started > 10_000L) {
-                    shutdown("Cannot verify SIM registration: " + e.getMessage());
+                    shutdown("Cannot verify SIM registration: " + summary);
                 } else {
                     SimBridge.bind(this);
                     publish(VoAnyState.Phase.STARTING, "Waiting for Shizuku SIM service...");
@@ -203,6 +209,33 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         activePath = current;
         activePathGen = pathGen;
         long now = SystemClock.elapsedRealtime();
+        boolean socks = VoAny.preferences().getBoolean("socks5", false);
+
+        if (socks) {
+            // The upstream SOCKS5 association is tied to the selected underlying network.
+            // Rebuild the ePDG instead of attempting a MOBIKE exchange through the proxy.
+            if (vpn == null) {
+                NetworkManager.notifyPathChanged(current != null, pathGen);
+                return;
+            }
+            boolean up = vpn.getState() == VpnStateService.State.CONNECTED && !tearingDown;
+            if (up || connecting || pendingConnect || imsStarted) {
+                MobilityLog.add("EPDG", "SOCKS5 upstream path "
+                        + (current == null ? "lost" : "changed to " + current.label) + " — rebuilding ePDG");
+                stopTunnel();
+                nextAttempt = 0;
+                if (current == null) {
+                    publish(VoAnyState.Phase.WAITING_NETWORK, "No Internet — SOCKS5 upstream unavailable");
+                } else {
+                    publish(VoAnyState.Phase.RECONNECTING, "Restarting SOCKS5 upstream on " + current.label);
+                }
+            } else {
+                NetworkManager.notifyPathChanged(current != null, pathGen);
+                nextAttempt = 0;
+            }
+            advance();
+            return;
+        }
 
         if (vpn == null) {
             NetworkManager.notifyPathChanged(current != null, pathGen);
@@ -326,6 +359,11 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         if (!NetworkPolicy.mayConnect(VoAny.network, true)) {
             if (!"UNKNOWN".equals(VoAny.network)) return;
             publish(VoAnyState.Phase.STARTING, "Checking SIM WWAN isolation...");
+            return;
+        }
+        String socksError = socks5ConfigError();
+        if (socksError != null) {
+            shutdown(socksError);
             return;
         }
 
@@ -502,7 +540,9 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             }
             connecting = true;
             long token = generation;
-            String via = activePath == null ? "Internet" : activePath.label;
+            boolean socks = VoAny.preferences().getBoolean("socks5", false);
+            String via = socks ? "SOCKS5 DNS " + socks5DnsServer()
+                    : activePath == null ? "Internet" : activePath.label;
             publish(VoAnyState.Phase.CONNECTING_EPDG, "Resolving ePDG via " + via + "...");
             io.execute(() -> connect(network, token));
         }
@@ -517,14 +557,28 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             long nowMs = SystemClock.elapsedRealtime();
             failedGateways.entrySet().removeIf(e -> nowMs >= e.getValue());
             boolean preferIpv6 = VoAny.preferences().getBoolean("preferIpv6", false);
-            boolean hasIpv6 = NetworkPaths.hasIpv6(getSystemService(ConnectivityManager.class), network);
-            java.net.InetAddress[] resolved = network.getAllByName(host);
-            java.net.InetAddress gatewayAddress = IpEndpoints.outer(resolved, preferIpv6, hasIpv6, failedGateways.keySet());
+            boolean socks = VoAny.preferences().getBoolean("socks5", false);
+            boolean hasIpv6 = !socks && NetworkPaths.hasIpv6(getSystemService(ConnectivityManager.class), network);
+            boolean ipv6Available = socks || hasIpv6;
+            java.net.InetAddress[] resolved;
+            String socksDns = socks5DnsServer();
+            if (socks) {
+                MobilityLog.add("EPDG", "Resolving " + host + " via SOCKS5 DNS " + socksDns);
+                resolved = socksDnsResolver(network).resolve(host);
+                if (resolved.length == 0) throw new java.net.UnknownHostException("No ePDG address for " + host);
+            } else {
+                resolved = network.getAllByName(host);
+            }
+            java.net.InetAddress gatewayAddress = IpEndpoints.outer(resolved, preferIpv6,
+                    ipv6Available, failedGateways.keySet());
             String gateway = gatewayAddress.getHostAddress();
+            if (socks) MobilityLog.add("EPDG", "Resolved " + host + " via SOCKS5 DNS "
+                    + socksDns + " -> " + gateway);
             boolean hasAlt = false;
             for (java.net.InetAddress addr : resolved) {
                 String ip = addr.getHostAddress();
-                if (!ip.equals(gateway) && !failedGateways.containsKey(ip) && (addr.getAddress().length != 16 || hasIpv6)) {
+                if (!ip.equals(gateway) && !failedGateways.containsKey(ip)
+                        && (addr.getAddress().length != 16 || ipv6Available)) {
                     hasAlt = true;
                     break;
                 }
@@ -537,6 +591,15 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
             Lwip.selected = VoAny.preferences().getBoolean("lwip", true);
             if (Lwip.selected) Lwip.init();
             Lwip.underlying = network;
+            stopSocksRelay();
+            Socks5TunnelRelay relay = null;
+            if (socks) {
+                relay = startSocksRelay(network, gatewayAddress);
+                if (stopping || destroyed || generation != token) {
+                    if (socksRelay == relay) stopSocksRelay();
+                    return;
+                }
+            }
 
             VpnProfileSource db = new VpnProfileSource(this);
             db.open();
@@ -547,10 +610,14 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
                 boolean existing = p != null;
                 if (!existing) p = new VpnProfile();
                 p.setName("VoAny SIM " + (sim.getInt("slot") + 1));
-                p.setGateway(gateway);
+                // In SOCKS mode strongSwan talks to the loopback relay on its dynamic
+                // high port. A non-500 server port makes it use UDP-encapsulated IKE/ESP
+                // from the first exchange.
+                p.setGateway(socks ? Socks5TunnelRelay.LOOPBACK_GATEWAY : gateway);
+                p.setPort(socks ? relay.getLocalPort() : 500);
                 p.setRemoteId("@ims");
                 p.setFlags(VpnProfile.FLAGS_SUPPRESS_CERT_REQS
-                        | (resolvedFamily == 6 ? VpnProfile.FLAGS_IPv6_TRANSPORT : 0));
+                        | (!socks && resolvedFamily == 6 ? VpnProfile.FLAGS_IPv6_TRANSPORT : 0));
                 p.setVpnType(VpnType.IKEV2_EAP_AKA);
                 p.setUsername(sim.getString("nai"));
                 p.setLocalId(sim.getString("nai"));
@@ -593,6 +660,7 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
                 publish(VoAnyState.Phase.CONNECTING_EPDG, "Connecting ePDG (" + gateway + ")...");
             });
         } catch (Exception e) {
+            stopSocksRelay();
             main.post(() -> {
                 if (!destroyed && !stopping && generation == token) {
                     connecting = false;
@@ -608,6 +676,89 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         }
     }
 
+    private String socks5ConfigError() {
+        android.content.SharedPreferences prefs = VoAny.preferences();
+        if (!prefs.getBoolean("socks5", false)) return null;
+        if (!prefs.getBoolean("lwip", true)) return "SOCKS5 upstream requires the lwIP userspace backend";
+        String host = prefs.getString("socks5Host", "").trim();
+        if (host.isEmpty()) return "Configure the SOCKS5 proxy host in Advanced settings";
+        int port = prefs.getInt("socks5Port", 1080);
+        if (port < 1 || port > 65535) return "Invalid SOCKS5 proxy port";
+        String user = prefs.getString("socks5User", "");
+        String pass = prefs.getString("socks5Password", "");
+        if (user.isEmpty() && !pass.isEmpty()) return "SOCKS5 username is required when a password is set";
+        if (user.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 255
+                || pass.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 255) {
+            return "SOCKS5 username/password must be at most 255 bytes";
+        }
+        return null;
+    }
+
+    private String socks5DnsServer() {
+        String dns = VoAny.preferences().getString("socks5Dns", "1.1.1.1").trim();
+        return dns.isEmpty() ? "1.1.1.1" : dns;
+    }
+
+    private Socks5DnsResolver socksDnsResolver(Network network) throws Exception {
+        android.content.SharedPreferences prefs = VoAny.preferences();
+        String proxyHost = prefs.getString("socks5Host", "").trim();
+        if (proxyHost.startsWith("[") && proxyHost.endsWith("]")) {
+            proxyHost = proxyHost.substring(1, proxyHost.length() - 1);
+        }
+        if (proxyHost.isEmpty()) throw new java.io.IOException("SOCKS5 proxy host is not configured");
+        final java.net.InetAddress[] proxyAddresses = network.getAllByName(proxyHost);
+        if (proxyAddresses == null || proxyAddresses.length == 0) {
+            throw new java.io.IOException("SOCKS5 proxy host resolved to no addresses");
+        }
+        Socks5Client.Binder binder = new Socks5Client.Binder() {
+            @Override public void bind(java.net.Socket socket) throws java.io.IOException {
+                network.bindSocket(socket);
+            }
+            @Override public void bind(java.net.DatagramSocket socket) throws java.io.IOException {
+                network.bindSocket(socket);
+            }
+        };
+        return new Socks5DnsResolver(proxyAddresses, prefs.getInt("socks5Port", 1080),
+                prefs.getString("socks5User", ""), prefs.getString("socks5Password", ""),
+                socks5DnsServer(), binder, 5000);
+    }
+
+    private Socks5TunnelRelay startSocksRelay(Network network, java.net.InetAddress gateway) throws Exception {
+        android.content.SharedPreferences prefs = VoAny.preferences();
+        final Socks5TunnelRelay relay = new Socks5TunnelRelay(network, gateway,
+                prefs.getString("socks5Host", "").trim(),
+                prefs.getInt("socks5Port", 1080),
+                prefs.getString("socks5User", ""),
+                prefs.getString("socks5Password", ""));
+        relay.setFailureListener(() -> main.post(() -> onSocksRelayFailure(relay)));
+        socksRelay = relay;
+        try {
+            relay.start();
+        } catch (Exception e) {
+            if (socksRelay == relay) socksRelay = null;
+            relay.close();
+            throw e;
+        }
+        MobilityLog.add("EPDG", "Routing ePDG IKE/ESP via SOCKS5 "
+                + prefs.getString("socks5Host", "").trim() + ":" + prefs.getInt("socks5Port", 1080));
+        return relay;
+    }
+
+    private void stopSocksRelay() {
+        Socks5TunnelRelay relay = socksRelay;
+        socksRelay = null;
+        if (relay != null) relay.close();
+    }
+
+    private void onSocksRelayFailure(Socks5TunnelRelay failed) {
+        if (destroyed || stopping || socksRelay != failed) return;
+        MobilityLog.add("EPDG", "SOCKS5 upstream lost — rebuilding ePDG");
+        stopTunnel();
+        nextAttempt = SystemClock.elapsedRealtime() + 1_000L;
+        publish(VoAnyState.Phase.RECONNECTING, "SOCKS5 upstream lost — reconnecting...");
+        scheduleAdvanceAt(nextAttempt + 50L);
+    }
+
     private void stopTunnel() {
         generation++;
         connecting = false;
@@ -619,6 +770,7 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         pathProbeOk = false;
         pathOutageStart = 0;
         ImsController.stop();
+        stopSocksRelay();
         if (vpn != null) {
             boolean needsTeardown = vpn.getState() != VpnStateService.State.DISABLED;
             tearingDown = needsTeardown;
@@ -636,7 +788,7 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         MobilityLog.add("SIM", "Service stopping: " + reason);
         VoAny.preferences().edit().putBoolean("serviceWanted", false).apply();
         stopTunnel();
-        String backend = VoAny.preferences().getBoolean("lwip", true) ? "lwIP" : "Android VPN";
+        String backend = VoAny.backendLabel();
         VoAnyState.Phase endPhase = NetworkPolicy.registered(VoAny.network)
                 ? VoAnyState.Phase.BLOCKED_WWAN
                 : "Service stopped".equals(reason) ? VoAnyState.Phase.STOPPED : VoAnyState.Phase.ERROR;
@@ -657,7 +809,7 @@ public final class VoAnyService extends Service implements VpnStateService.VpnSt
         boolean sipUp = epdgUp && !pathChanging && ImsController.isRegistered();
         String pathLabel = activePath == null ? "No Internet" : activePath.describe();
         String quarantine = pathTracker == null ? "" : pathTracker.quarantineSummary();
-        String backend = VoAny.preferences().getBoolean("lwip", true) ? "lwIP" : "Android VPN";
+        String backend = VoAny.backendLabel();
         String inner = "Not assigned".equals(SimBridge.innerAddress) ? "" : SimBridge.innerAddress;
         String pcscf = "Not received".equals(SimBridge.pcscf) ? "" : SimBridge.pcscf;
 

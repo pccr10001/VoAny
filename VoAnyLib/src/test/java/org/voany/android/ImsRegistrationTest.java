@@ -2,6 +2,7 @@ package org.voany.android;
 import org.junit.Test;
 import static org.junit.Assert.*;
 import org.voany.android.ims.ImsRegistration;
+import org.voany.android.ims.Pani;
 import org.voany.android.sip.*;
 import java.util.*;
 import java.net.*;
@@ -74,12 +75,20 @@ public class ImsRegistrationTest {
         assertEquals("1e786488bd83e4bfe724231358c395d7",SipDigest.response("user",c,new byte[]{0,(byte)255,(byte)128,17,2,3,4,5},"REGISTER","sip:ims.example","00000001","fixed",new byte[0]));
     }
     private ImsRegistration session(Proxy p, boolean sync) {
+        return session(p,sync,Pani.ACCESS_TYPE);
+    }
+    private ImsRegistration session(Proxy p, boolean sync, String pani) {
         int[] calls={0};
         return new ImsRegistration(new ImsRegistration.Identity("user@ims.example","sip:user@ims.example","ims.example"),p,(r,a)->{
             assertEquals(16,r.length); assertEquals(16,a.length);
             if(sync && calls[0]++==0) {byte[] b=new byte[16];b[0]=(byte)0xdc;b[1]=14;return b;}
             byte[] b=new byte[44];b[0]=(byte)0xdb;b[1]=8;b[10]=16;b[27]=16;return b;
-        },text->{});
+        },text->{},java.util.UUID.randomUUID().toString(),pani);
+    }
+    @Test public void registerCarriesConfiguredAccessNetworkInfo() throws Exception {
+        Proxy p=new Proxy();
+        session(p,false,"IEEE-802.11;country=GB").register(3600);
+        assertEquals("IEEE-802.11;country=GB",p.request.first("P-Access-Network-Info"));
     }
     @Test public void authenticatesAndUsesGrantedLifetime() throws Exception {
         Proxy p=new Proxy();assertEquals(120,session(p,false).register(3600).expires);assertEquals(2,p.count);

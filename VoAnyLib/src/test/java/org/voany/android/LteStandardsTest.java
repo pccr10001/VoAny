@@ -838,4 +838,139 @@ public class LteStandardsTest {
         assertEquals(64, SimUserService.parseFcpRecordLength(fcp));
         assertEquals(-1, SimUserService.parseFcpRecordLength(new byte[]{0x6A, (byte) 0x82}));
     }
+
+    @Test public void simServiceCallParcelParsing() {
+        // Multi-line AOSP Parcel::print format with header + UTF-16 string words
+        String multiLine = "Result: Parcel(\n"
+                + "  0x00000000: 00000000 00000003 00310033 00000030 '........3.1.0...'\n"
+                + "  0x00000010: deadbeef cafebabe                   '........')\n";
+        byte[] expectedMulti = ByteBuffer.allocate(24).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0x00000003).putInt(0x00310033)
+                .putInt(0x00000030).putInt(0xdeadbeef).putInt(0xcafebabe).array();
+        assertArrayEquals(expectedMulti, SimUserService.parseServiceCallParcelBytes(multiLine));
+
+        // Single-line Parcel dump (<= 16 bytes)
+        String singleLine = "Result: Parcel(00000000 ffffffff '........')";
+        byte[] expectedSingle = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0xffffffff).array();
+        assertArrayEquals(expectedSingle, SimUserService.parseServiceCallParcelBytes(singleLine));
+
+        // Embedded single quote and closing paren inside ASCII preview must not stop parsing early
+        String embedded = "Result: Parcel(\n"
+                + "  0x00000000: 00000000 00000001 '....')..'\n"
+                + "  0x00000008: 00000002          '....')\n";
+        byte[] expectedEmbedded = ByteBuffer.allocate(12).order(ByteOrder.nativeOrder())
+                .putInt(0x00000000).putInt(0x00000001).putInt(0x00000002).array();
+        assertArrayEquals(expectedEmbedded, SimUserService.parseServiceCallParcelBytes(embedded));
+
+        // Rejection cases
+        assertNull(SimUserService.parseServiceCallParcelBytes(null));
+        assertNull(SimUserService.parseServiceCallParcelBytes("Result: Parcel(NULL)"));
+        assertNull(SimUserService.parseServiceCallParcelBytes("Result: Parcel(Error: 0xfffffffe \"denied\")"));
+        assertNull(SimUserService.parseServiceCallParcelBytes("service: Service iphonesubinfo does not exist"));
+    }
+
+    @Test public void simSmscAddressNormalization() {
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("\"+447802002606\",145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("\"447802002606\",145"));
+        assertEquals("07802002606", SimUserService.parseSmscAddress("\"07802002606\",129"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("\"+447802002606\""));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("+447802002606,145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("447802002606,145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("+CSCA: \"+447802002606\", 145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("\"+44 7802 002606\",145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress(
+                "\"002B003400340037003800300032003000300032003600300036\",145"));
+        assertEquals("+447802002606", SimUserService.parseSmscAddress("+447802002606"));
+
+        assertNull(SimUserService.parseSmscAddress(null));
+        assertNull(SimUserService.parseSmscAddress(""));
+        assertNull(SimUserService.parseSmscAddress("\"\",145"));
+        assertNull(SimUserService.parseSmscAddress("refresh error"));
+        assertNull(SimUserService.parseSmscAddress("+123456789012345678901"));
+        assertNull(SimUserService.parseSmscAddress("\"unterminated"));
+    }
+
+    @Test public void simEfSmspRecordParsing() {
+        // 28-byte record with +447802002606 (even digits) + trailing SW 90 00
+        byte[] rec28 = new byte[30];
+        java.util.Arrays.fill(rec28, (byte) 0xFF);
+        rec28[0] = (byte) 0xFD; // bit 2 = 0 (SC Address present)
+        rec28[13] = 0x07;       // 1 TON/NPI + 6 BCD bytes
+        rec28[14] = (byte) 0x91;
+        rec28[15] = 0x44;
+        rec28[16] = (byte) 0x87;
+        rec28[17] = 0x20;
+        rec28[18] = 0x00;
+        rec28[19] = 0x62;
+        rec28[20] = 0x60;
+        rec28[28] = (byte) 0x90;
+        rec28[29] = 0x00;
+        assertEquals("+447802002606", SimUserService.parseEfSmspRecord(rec28));
+
+        // 40-byte record (12-byte Alpha ID + 28-byte parameter block) with odd-digit +8613800100500
+        byte[] rec40 = new byte[40];
+        java.util.Arrays.fill(rec40, (byte) 0xFF);
+        rec40[12] = (byte) 0xFD;
+        rec40[12 + 13] = 0x08; // 1 TON/NPI + 7 BCD bytes
+        rec40[12 + 14] = (byte) 0x91;
+        rec40[12 + 15] = 0x68;
+        rec40[12 + 16] = 0x31;
+        rec40[12 + 17] = 0x08;
+        rec40[12 + 18] = 0x10;
+        rec40[12 + 19] = 0x00;
+        rec40[12 + 20] = 0x05;
+        rec40[12 + 21] = (byte) 0xF0;
+        assertEquals("+8613800100500", SimUserService.parseEfSmspRecord(rec40));
+
+        // National TON 0x81 (no leading +)
+        byte[] recNat = new byte[28];
+        java.util.Arrays.fill(recNat, (byte) 0xFF);
+        recNat[0] = (byte) 0xFD;
+        recNat[13] = 0x04;
+        recNat[14] = (byte) 0x81;
+        recNat[15] = 0x70;
+        recNat[16] = 0x08;
+        recNat[17] = (byte) 0xF2;
+        assertEquals("07802", SimUserService.parseEfSmspRecord(recNat));
+
+        // 0x0B-length record with trailing 0xFF padding bytes
+        byte[] recPadded = new byte[28];
+        java.util.Arrays.fill(recPadded, (byte) 0xFF);
+        recPadded[0] = (byte) 0xFD;
+        recPadded[13] = 0x0B;
+        recPadded[14] = (byte) 0x91;
+        recPadded[15] = 0x44;
+        recPadded[16] = (byte) 0x87;
+        recPadded[17] = 0x20;
+        recPadded[18] = 0x00;
+        recPadded[19] = 0x62;
+        recPadded[20] = 0x60;
+        assertEquals("+447802002606", SimUserService.parseEfSmspRecord(recPadded));
+
+        // Rejection cases: PI bit 2 set (0xFF or 0x02), blank FF record, SW 6A 82, malformed BCD
+        byte[] recAbsent = java.util.Arrays.copyOf(rec28, 28);
+        recAbsent[0] = 0x02;
+        assertNull(SimUserService.parseEfSmspRecord(recAbsent));
+        byte[] recBlank = new byte[28];
+        java.util.Arrays.fill(recBlank, (byte) 0xFF);
+        assertNull(SimUserService.parseEfSmspRecord(recBlank));
+        assertNull(SimUserService.parseEfSmspRecord(new byte[]{0x6A, (byte) 0x82}));
+        byte[] recBadBcd = java.util.Arrays.copyOf(rec28, 28);
+        recBadBcd[16] = (byte) 0xFA; // invalid nibble 0xA
+        assertNull(SimUserService.parseEfSmspRecord(recBadBcd));
+        byte[] recDigitAfterFiller = java.util.Arrays.copyOf(recPadded, 28);
+        recDigitAfterFiller[22] = 0x01; // digit after 0xFF filler
+        assertNull(SimUserService.parseEfSmspRecord(recDigitAfterFiller));
+    }
+
+    @Test public void smsUriNumericExtraction() {
+        assertEquals("+447802002606", org.voany.android.sms.SmsSession.numericFromUri("tel:+447802002606"));
+        assertEquals("+447802002606", org.voany.android.sms.SmsSession.numericFromUri(
+                "tel:+44-7802-002606;phone-context=ims.mnc010.mcc234.3gppnetwork.org"));
+        assertEquals("+447802002606", org.voany.android.sms.SmsSession.numericFromUri(
+                "sip:+447802002606@ims.mnc010.mcc234.3gppnetwork.org;user=phone"));
+        assertNull(org.voany.android.sms.SmsSession.numericFromUri(
+                "sip:smsc@ims.mnc010.mcc234.3gppnetwork.org"));
+    }
 }
